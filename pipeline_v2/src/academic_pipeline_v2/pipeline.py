@@ -6,7 +6,9 @@ import os
 import statistics
 import time
 import csv
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import ctypes
+import gc
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,52 @@ from .util import (
 
 
 LOG = logging.getLogger(__name__)
+
+
+SEMANTIC_MAX_ATTEMPTS = 3
+
+
+def _release_worker_memory() -> None:
+    """Return transient model/Pydantic allocations between bounded work windows."""
+    gc.collect()
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        trim = getattr(libc, "malloc_trim", None)
+        if trim is not None:
+            trim(0)
+    except (OSError, AttributeError):
+        # Non-glibc platforms can safely rely on normal garbage collection.
+        pass
+
+
+def _bounded_results(executor: ThreadPoolExecutor, records: list[DocumentRecord],
+                     worker: Any, max_inflight: int):
+    """Yield results while retaining at most ``max_inflight`` live futures."""
+    iterator = iter(records)
+    pending: dict[Any, DocumentRecord] = {}
+
+    def submit_one() -> bool:
+        try:
+            record = next(iterator)
+        except StopIteration:
+            return False
+        pending[executor.submit(worker, record)] = record
+        return True
+
+    for _ in range(max(1, max_inflight)):
+        if not submit_one():
+            break
+    completed_since_trim = 0
+    while pending:
+        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            record = pending.pop(future)
+            yield record, future.result()
+            completed_since_trim += 1
+            submit_one()
+        if completed_since_trim >= max(1, max_inflight):
+            _release_worker_memory()
+            completed_since_trim = 0
 
 
 def _safe_failure_code(exc: Exception) -> str:
@@ -238,16 +286,18 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
     semantic_ids: set[str] = set()
     semantic_metrics: dict[str, dict[str, Any]] = {}
 
-    def semantic_one(record: DocumentRecord) -> tuple[str, dict[str, Any]] | None:
+    def semantic_one(record: DocumentRecord) -> tuple[str, str, dict[str, Any]]:
         canonical = canonicals.get(record.document_id)
         if canonical is None:
-            return None
+            return "failed", record.document_id, {}
         checkpoint = store.load_metadata(record)
         if canonical.extraction_status.value == "model_failed":
-            store.fail(checkpoint, "semantic", "canonical_page_unrecoverable")
+            if not (checkpoint.failure_stage == "semantic"
+                    and checkpoint.failure_code == "canonical_page_unrecoverable"):
+                store.fail(checkpoint, "semantic", "canonical_page_unrecoverable")
             LOG.error("Semantic extraction blocked document_id=%s code=%s",
                       record.document_id, "canonical_page_unrecoverable")
-            return None
+            return "permanent_failure", record.document_id, {}
         stage_fp = _semantic_fingerprint(config, canonical)
         model_type = CVExtraction if record.document_type == DocumentType.CV else LetterExtraction
         cached = store.load_artifact(checkpoint, "semantic", model_type, stage_fp)
@@ -258,7 +308,7 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
         elif isinstance(cached, LetterExtraction):
             cached_failed = cached.extraction_status.value == "model_failed"
         if cached is not None and (not retry_failed or not cached_failed):
-            return record.document_id, {
+            return "cached", record.document_id, {
                 **checkpoint.metrics.get("semantic", {}), "cached": True,
             }
         started = time.monotonic()
@@ -288,7 +338,7 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                 "source_sha256": record.source_sha256,
                 "mentions": [mention.model_dump(mode="json") for mention in result.mentions],
             })
-            return record.document_id, model_metrics
+            return "saved", record.document_id, model_metrics
         except Exception as exc:
             code = _safe_failure_code(exc)
             if isinstance(exc, ValidationError):
@@ -303,23 +353,64 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
             store.fail(checkpoint, "semantic", code)
             LOG.error("Semantic extraction failed document_id=%s error=%s code=%s",
                       record.document_id, type(exc).__name__, code)
-            return None
+            return "failed", record.document_id, {}
 
+    new_records: list[DocumentRecord] = []
+    retry_records: list[DocumentRecord] = []
+    permanent_records: list[DocumentRecord] = []
+    for record in documents:
+        checkpoint = store.load_metadata(record)
+        if checkpoint.stages.get("semantic") == "completed":
+            semantic_ids.add(record.document_id)
+            semantic_metrics[record.document_id] = {
+                **checkpoint.metrics.get("semantic", {}), "cached": True,
+            }
+        elif (checkpoint.failure_stage == "semantic"
+              and checkpoint.failure_code == "canonical_page_unrecoverable"):
+            permanent_records.append(record)
+        elif checkpoint.failure_stage == "semantic":
+            attempts = checkpoint.retry_counts.get("semantic", 0)
+            if retry_failed and attempts < SEMANTIC_MAX_ATTEMPTS:
+                retry_records.append(record)
+            else:
+                permanent_records.append(record)
+        else:
+            new_records.append(record)
+
+    # Untouched documents always precede repeat failures. This prevents a small set of
+    # pathological documents from consuming every resume cycle.
+    semantic_work = new_records + retry_records
+    attempted = saved = failed = permanent = 0
+    LOG.info(
+        "Semantic scheduler starting cached=%d new=%d retryable=%d exhausted=%d max_inflight=%d",
+        len(semantic_ids), len(new_records), len(retry_records), len(permanent_records),
+        config.model.max_inflight,
+    )
     with ThreadPoolExecutor(max_workers=config.model.max_inflight) as executor:
-        futures = [executor.submit(semantic_one, record) for record in documents]
-        for future in as_completed(futures):
-            value = future.result()
-            if value:
-                document_id, model_metrics = value
+        for _, value in _bounded_results(
+                executor, semantic_work, semantic_one, config.model.max_inflight):
+            attempted += 1
+            outcome, document_id, model_metrics = value
+            if outcome in {"saved", "cached"}:
                 semantic_ids.add(document_id)
                 semantic_metrics[document_id] = model_metrics
+                saved += outcome == "saved"
+            elif outcome == "permanent_failure":
+                permanent += 1
+            else:
+                failed += 1
+            if attempted % 25 == 0 or attempted == len(semantic_work):
+                LOG.info(
+                    "Semantic progress attempted=%d saved=%d failed=%d permanent=%d remaining=%d",
+                    attempted, saved, failed, permanent, len(semantic_work) - attempted,
+                )
+    _release_worker_memory()
 
     registry = EntityRegistry(config.state_root / "registry.sqlite")
     processed: list[dict[str, Any]] = []
     redactions: list[dict[str, Any]] = []
     timing_rows: list[dict[str, Any]] = []
     try:
-        resolved_by_document: dict[str, dict[str, Any]] = {}
         for record in documents:
             canonical = canonicals.get(record.document_id)
             extraction = (_load_semantic_artifact(config, store, record, canonical)
@@ -327,14 +418,16 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
             if canonical is None or extraction is None:
                 continue
             resolved = registry.resolve_document(canonical, extraction)
-            resolved_by_document[record.document_id] = resolved
             atomic_json(protected / "entity_mappings" / f"{record.document_id}.json", resolved)
+            del resolved, extraction, canonical
+        _release_worker_memory()
 
         def privacy_one(record: DocumentRecord) -> dict[str, Any] | None:
             canonical = canonicals.get(record.document_id)
             extraction = (_load_semantic_artifact(config, store, record, canonical)
                           if canonical is not None else None)
-            resolved = resolved_by_document.get(record.document_id)
+            resolved_path = protected / "entity_mappings" / f"{record.document_id}.json"
+            resolved = read_json(resolved_path) if resolved_path.exists() else None
             if canonical is None or extraction is None or resolved is None:
                 return None
             checkpoint = store.load_metadata(record)
@@ -343,8 +436,10 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
             cached = store.load_artifact(checkpoint, "privacy", None, stage_fp)
             cached_privacy = (PrivacyResult.model_validate(cached["privacy"])
                               if cached is not None else None)
-            if cached is not None and (not retry_failed or
-                                       cached_privacy.release_status != "withheld"):
+            # A completed privacy decision is authoritative for this stage fingerprint.
+            # Resume must not repeatedly spend model calls on the same withheld artifact;
+            # explicit review/repair commands handle those cases.
+            if cached is not None:
                 return {"document": record, "canonical": None, "extraction": None,
                         "resolved": resolved, "page_count": len(canonical.pages),
                         "ocr_page_count": sum(page.extraction_method == "ocr"
@@ -401,11 +496,17 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                 return None
 
         with ThreadPoolExecutor(max_workers=config.model.max_inflight) as executor:
-            futures = {executor.submit(privacy_one, record): record for record in documents}
-            for future in as_completed(futures):
-                row = future.result()
+            privacy_attempted = 0
+            for _, row in _bounded_results(
+                    executor, documents, privacy_one, config.model.max_inflight):
+                privacy_attempted += 1
                 if row:
                     processed.append(row)
+                if privacy_attempted % 25 == 0 or privacy_attempted == len(documents):
+                    LOG.info("Privacy progress attempted=%d completed=%d remaining=%d",
+                             privacy_attempted, len(processed),
+                             len(documents) - privacy_attempted)
+        _release_worker_memory()
 
         processed_ids = {row["document"].document_id for row in processed}
         for record in documents:

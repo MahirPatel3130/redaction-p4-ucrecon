@@ -3,6 +3,9 @@ from __future__ import annotations
 import csv
 import json
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pymupdf
@@ -26,8 +29,8 @@ from academic_pipeline_v2.models import (
 from academic_pipeline_v2.ner import NERSpan
 from academic_pipeline_v2.privacy import RawCandidateReview, _scan, validate_privacy
 from academic_pipeline_v2.pipeline import (
-    _load_canonicals, apply_ner_review_stage, export_candidate_stage, extract_stage,
-    finalize_review_stage, inventory_stage, process_stage, release_stage,
+    _bounded_results, _load_canonicals, apply_ner_review_stage, export_candidate_stage,
+    extract_stage, finalize_review_stage, inventory_stage, process_stage, release_stage,
 )
 from academic_pipeline_v2.checkpoints import CheckpointStore
 from academic_pipeline_v2.registry import EntityRegistry
@@ -110,6 +113,35 @@ def test_canonical_corpus_is_loaded_lazily(tmp_path: Path) -> None:
     first = artifacts.get(documents[0].document_id)
     assert first is not None
     assert first.document_id == documents[0].document_id
+
+
+def test_bounded_scheduler_never_queues_the_full_corpus() -> None:
+    records = [DocumentRecord(
+        application_id="application_12345678901234567890",
+        document_id=f"document_{index:020d}",
+        document_type=DocumentType.CV,
+        source_path=f"/protected/{index}.pdf",
+        source_relative_path=f"application/{index}.pdf",
+        source_sha256=f"{index:064x}",
+    ) for index in range(40)]
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def worker(record: DocumentRecord) -> str:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        time.sleep(0.002)
+        with lock:
+            active -= 1
+        return record.document_id
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(_bounded_results(executor, records, worker, 4))
+    assert len(results) == len(records)
+    assert peak <= 4
 
 
 def test_semantic_confidence_is_required_and_never_invented() -> None:
