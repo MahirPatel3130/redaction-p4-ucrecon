@@ -182,16 +182,49 @@ def _structured_mention_count(extraction: CVExtraction | LetterExtraction | None
                 for field in fields if field.value is not None and field.evidence})
 
 
-def _load_canonicals(config: PipelineConfig, documents: list[DocumentRecord]) -> dict[str, CanonicalDocument]:
-    store = CheckpointStore(config.output_root / "protected", config.cache_fingerprint())
-    result = {}
-    for record in documents:
-        checkpoint = store.load_metadata(record)
-        value = store.load_artifact(checkpoint, "canonical", CanonicalDocument,
-                                    _extraction_fingerprint(config, record))
-        if value is not None:
-            result[record.document_id] = value
-    return result
+def _contextual_signature(extraction: CVExtraction | LetterExtraction | None) -> list[str]:
+    if not isinstance(extraction, CVExtraction):
+        return []
+    values = {
+        " ".join(str(field.value).casefold().split())
+        for field in extraction.research_fields + extraction.research_methods
+        if field.status == ValueStatus.FOUND and field.value
+    }
+    return sorted(value for value in values if value)
+
+
+class _CanonicalArtifacts:
+    """Load canonical artifacts on demand instead of retaining the corpus in RAM."""
+
+    def __init__(self, config: PipelineConfig, documents: list[DocumentRecord]):
+        self.config = config
+        self.records = {record.document_id: record for record in documents}
+        self.store = CheckpointStore(config.output_root / "protected",
+                                     config.cache_fingerprint())
+
+    def get(self, document_id: str) -> CanonicalDocument | None:
+        record = self.records.get(document_id)
+        if record is None:
+            return None
+        checkpoint = self.store.load_metadata(record)
+        return self.store.load_artifact(
+            checkpoint, "canonical", CanonicalDocument,
+            _extraction_fingerprint(self.config, record),
+        )
+
+
+def _load_canonicals(config: PipelineConfig,
+                     documents: list[DocumentRecord]) -> _CanonicalArtifacts:
+    return _CanonicalArtifacts(config, documents)
+
+
+def _load_semantic_artifact(config: PipelineConfig, store: CheckpointStore,
+                            record: DocumentRecord,
+                            canonical: CanonicalDocument) -> CVExtraction | LetterExtraction | None:
+    checkpoint = store.load_metadata(record)
+    model_type = CVExtraction if record.document_type == DocumentType.CV else LetterExtraction
+    return store.load_artifact(checkpoint, "semantic", model_type,
+                               _semantic_fingerprint(config, canonical))
 
 
 def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[str, Any]:
@@ -202,11 +235,10 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
     store = CheckpointStore(protected, config.cache_fingerprint())
     backend = create_backend(config.model)
     ner_backend = create_ner_backend(config.ner)
-    semantic: dict[str, CVExtraction | LetterExtraction] = {}
+    semantic_ids: set[str] = set()
     semantic_metrics: dict[str, dict[str, Any]] = {}
 
-    def semantic_one(record: DocumentRecord) -> tuple[str, CVExtraction | LetterExtraction,
-                                                       dict[str, Any]] | None:
+    def semantic_one(record: DocumentRecord) -> tuple[str, dict[str, Any]] | None:
         canonical = canonicals.get(record.document_id)
         if canonical is None:
             return None
@@ -226,7 +258,7 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
         elif isinstance(cached, LetterExtraction):
             cached_failed = cached.extraction_status.value == "model_failed"
         if cached is not None and (not retry_failed or not cached_failed):
-            return record.document_id, cached, {
+            return record.document_id, {
                 **checkpoint.metrics.get("semantic", {}), "cached": True,
             }
         started = time.monotonic()
@@ -256,7 +288,7 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                 "source_sha256": record.source_sha256,
                 "mentions": [mention.model_dump(mode="json") for mention in result.mentions],
             })
-            return record.document_id, result, model_metrics
+            return record.document_id, model_metrics
         except Exception as exc:
             code = _safe_failure_code(exc)
             if isinstance(exc, ValidationError):
@@ -278,8 +310,8 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
         for future in as_completed(futures):
             value = future.result()
             if value:
-                document_id, extraction, model_metrics = value
-                semantic[document_id] = extraction
+                document_id, model_metrics = value
+                semantic_ids.add(document_id)
                 semantic_metrics[document_id] = model_metrics
 
     registry = EntityRegistry(config.state_root / "registry.sqlite")
@@ -290,7 +322,8 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
         resolved_by_document: dict[str, dict[str, Any]] = {}
         for record in documents:
             canonical = canonicals.get(record.document_id)
-            extraction = semantic.get(record.document_id)
+            extraction = (_load_semantic_artifact(config, store, record, canonical)
+                          if canonical is not None else None)
             if canonical is None or extraction is None:
                 continue
             resolved = registry.resolve_document(canonical, extraction)
@@ -299,7 +332,8 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
 
         def privacy_one(record: DocumentRecord) -> dict[str, Any] | None:
             canonical = canonicals.get(record.document_id)
-            extraction = semantic.get(record.document_id)
+            extraction = (_load_semantic_artifact(config, store, record, canonical)
+                          if canonical is not None else None)
             resolved = resolved_by_document.get(record.document_id)
             if canonical is None or extraction is None or resolved is None:
                 return None
@@ -311,8 +345,12 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                               if cached is not None else None)
             if cached is not None and (not retry_failed or
                                        cached_privacy.release_status != "withheld"):
-                return {"document": record, "canonical": canonical, "extraction": extraction,
-                        "resolved": resolved,
+                return {"document": record, "canonical": None, "extraction": None,
+                        "resolved": resolved, "page_count": len(canonical.pages),
+                        "ocr_page_count": sum(page.extraction_method == "ocr"
+                                              for page in canonical.pages),
+                        "structured_mention_count": _structured_mention_count(extraction),
+                        "contextual_signature": _contextual_signature(extraction),
                         "privacy": cached_privacy,
                         "deidentified_text": cached.get("deidentified_text", ""),
                         "redactions": cached.get("redactions", []),
@@ -345,8 +383,13 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                 store.save_artifact(checkpoint, "privacy", artifact, stage_fp)
                 atomic_json(protected / "qa_reports" / f"{record.document_id}.json",
                             privacy.model_dump(mode="json"))
-                return {"document": record, "canonical": canonical, "extraction": extraction,
+                return {"document": record, "canonical": None, "extraction": None,
                         "resolved": resolved, "privacy": privacy,
+                        "page_count": len(canonical.pages),
+                        "ocr_page_count": sum(page.extraction_method == "ocr"
+                                              for page in canonical.pages),
+                        "structured_mention_count": _structured_mention_count(extraction),
+                        "contextual_signature": _contextual_signature(extraction),
                         "deidentified_text": artifact["deidentified_text"],
                         "redactions": document_redactions, "processing_status": "completed",
                         "extraction_status": "completed", "privacy_metrics": privacy_metrics}
@@ -373,11 +416,13 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                 application_id=record.application_id, document_id=record.document_id,
                 release_status="withheld", reason_codes=["processing_failed"],
             )
-            processed.append({"document": record, "canonical": canonicals.get(record.document_id),
-                              "extraction": semantic.get(record.document_id), "resolved": {},
+            processed.append({"document": record, "canonical": None,
+                              "extraction": None, "resolved": {},
                               "privacy": privacy, "deidentified_text": "", "redactions": [],
+                              "page_count": 0, "ocr_page_count": 0,
+                              "structured_mention_count": 0, "contextual_signature": [],
                               "processing_status": "failed", "extraction_status":
-                              "failed" if record.document_id not in semantic else "completed",
+                              "failed" if record.document_id not in semantic_ids else "completed",
                               "failure_code": checkpoint.failure_code})
         processed.sort(key=lambda row: row["document"].document_id)
         redactions = [redaction for row in processed for redaction in row.get("redactions", [])]
@@ -393,9 +438,8 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                 "application_id": row["document"].application_id,
                 "document_id": document_id,
                 "document_type": row["document"].document_type.value,
-                "page_count": len(row["canonical"].pages) if row.get("canonical") else 0,
-                "ocr_page_count": sum(page.extraction_method == "ocr" for page in row["canonical"].pages)
-                    if row.get("canonical") else 0,
+                "page_count": row.get("page_count", 0),
+                "ocr_page_count": row.get("ocr_page_count", 0),
                 "canonical_seconds": checkpoint.timings_seconds.get("canonical", 0.0),
                 "semantic_seconds": checkpoint.timings_seconds.get("semantic", 0.0),
                 "privacy_seconds": checkpoint.timings_seconds.get("privacy", 0.0),
@@ -407,7 +451,7 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                                   + privacy_row.get("output_tokens", 0)),
                 "model_calls": semantic_row.get("calls", 0) + privacy_row.get("calls", 0),
                 "repair_count": semantic_row.get("repairs", 0) + privacy_row.get("repairs", 0),
-                "structured_mention_count": _structured_mention_count(row.get("extraction")),
+                "structured_mention_count": row.get("structured_mention_count", 0),
                 "ner_backend": privacy_row.get("ner_backend", "none"),
                 "ner_candidate_count": privacy_row.get("ner_candidate_count", 0),
                 "ner_final_candidate_count": privacy_row.get("ner_final_candidate_count", 0),
@@ -503,8 +547,11 @@ def load_processed(config: PipelineConfig) -> tuple[list[dict[str, Any]], list[d
                 rows.append({"document": record, "canonical": None, "extraction": None,
                              "resolved": {}, "privacy": privacy, "redactions": [],
                              "deidentified_text": "", "processing_status": "failed",
-                             "extraction_status": "failed", "failure_code": checkpoint.failure_code})
+                             "extraction_status": "failed", "failure_code": checkpoint.failure_code,
+                             "page_count": 0, "ocr_page_count": 0})
                 continue
+            page_count = len(canonical.pages)
+            ocr_page_count = sum(page.extraction_method == "ocr" for page in canonical.pages)
             model_type = CVExtraction if record.document_type == DocumentType.CV else LetterExtraction
             semantic_fp = _semantic_fingerprint(config, canonical)
             extraction = store.load_artifact(checkpoint, "semantic", model_type, semantic_fp)
@@ -513,10 +560,11 @@ def load_processed(config: PipelineConfig) -> tuple[list[dict[str, Any]], list[d
                                         document_id=record.document_id,
                                         release_status="withheld",
                                         reason_codes=["processing_failed"])
-                rows.append({"document": record, "canonical": canonical, "extraction": None,
+                rows.append({"document": record, "canonical": None, "extraction": None,
                              "resolved": {}, "privacy": privacy, "redactions": [],
                              "deidentified_text": "", "processing_status": "failed",
-                             "extraction_status": "failed", "failure_code": checkpoint.failure_code})
+                             "extraction_status": "failed", "failure_code": checkpoint.failure_code,
+                             "page_count": page_count, "ocr_page_count": ocr_page_count})
                 continue
             resolved_path = protected / "entity_mappings" / f"{record.document_id}.json"
             resolved = read_json(resolved_path) if resolved_path.exists() else registry.resolve_document(
@@ -530,11 +578,12 @@ def load_processed(config: PipelineConfig) -> tuple[list[dict[str, Any]], list[d
                                         reason_codes=["privacy_not_completed"])
                 artifact = {"privacy": privacy.model_dump(mode="json"), "redactions": [],
                             "deidentified_text": ""}
-            rows.append({"document": record, "canonical": canonical, "extraction": extraction,
+            rows.append({"document": record, "canonical": None, "extraction": extraction,
                          "resolved": resolved, "privacy": PrivacyResult.model_validate(artifact["privacy"]),
                          "redactions": artifact.get("redactions", []),
                          "deidentified_text": artifact.get("deidentified_text", ""),
-                         "processing_status": "completed", "extraction_status": "completed"})
+                         "processing_status": "completed", "extraction_status": "completed",
+                         "page_count": page_count, "ocr_page_count": ocr_page_count})
         return [row.model_dump(mode="json") for row in applications], rows
     finally:
         registry.close()

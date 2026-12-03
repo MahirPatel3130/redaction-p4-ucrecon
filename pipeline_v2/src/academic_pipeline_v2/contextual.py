@@ -27,7 +27,12 @@ def assess_contextual_risk(applications: list[Any], processed: list[dict[str, An
     signatures: dict[str, tuple[str, ...]] = {}
     for row in processed:
         extraction = row.get("extraction")
-        if isinstance(extraction, CVExtraction):
+        retained = row.get("contextual_signature")
+        if retained is not None:
+            signature = tuple(str(value) for value in retained if value)
+            if signature:
+                signatures[row["document"].application_id] = signature
+        elif isinstance(extraction, CVExtraction):
             signature = _retained_signature(extraction)
             if signature:
                 signatures[row["document"].application_id] = signature

@@ -26,8 +26,8 @@ from academic_pipeline_v2.models import (
 from academic_pipeline_v2.ner import NERSpan
 from academic_pipeline_v2.privacy import RawCandidateReview, _scan, validate_privacy
 from academic_pipeline_v2.pipeline import (
-    apply_ner_review_stage, export_candidate_stage, finalize_review_stage, inventory_stage,
-    process_stage, release_stage,
+    _load_canonicals, apply_ner_review_stage, export_candidate_stage, extract_stage,
+    finalize_review_stage, inventory_stage, process_stage, release_stage,
 )
 from academic_pipeline_v2.checkpoints import CheckpointStore
 from academic_pipeline_v2.registry import EntityRegistry
@@ -98,6 +98,18 @@ def test_inventory_and_canonical_offsets(tmp_path: Path) -> None:
     assert canonical.pages[0].blocks
     for block in canonical.pages[0].blocks:
         assert canonical.text[block.document_start:block.document_end] == block.text
+
+
+def test_canonical_corpus_is_loaded_lazily(tmp_path: Path) -> None:
+    config = config_for(tmp_path)
+    _, documents = inventory_stage(config)
+    extract_stage(config)
+    artifacts = _load_canonicals(config, documents)
+    assert not hasattr(artifacts, "values")
+    assert set(artifacts.records) == {record.document_id for record in documents}
+    first = artifacts.get(documents[0].document_id)
+    assert first is not None
+    assert first.document_id == documents[0].document_id
 
 
 def test_semantic_confidence_is_required_and_never_invented() -> None:

@@ -340,10 +340,8 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                 "schema_version": SCHEMA_VERSION, "application_id": document.application_id,
                 "document_id": document.document_id, "document_type": document.document_type.value,
                 "letter_index": document.letter_index,
-                "page_count": len(row["canonical"].pages) if row.get("canonical") else 0,
-                "ocr_page_count": sum(page.extraction_method == "ocr"
-                                      for page in row["canonical"].pages)
-                if row.get("canonical") else 0,
+                "page_count": row.get("page_count", 0),
+                "ocr_page_count": row.get("ocr_page_count", 0),
                 "processing_status": row.get("processing_status", "completed"),
                 "release_status": privacy.release_status,
                 "failure_code": row.get("failure_code"),
@@ -477,9 +475,9 @@ def select_review_sample(processed: list[dict[str, Any]], fraction: float,
                 if row["privacy"].release_status == "validated_candidate"]
     count = min(len(eligible), max(minimum, int(len(eligible) * fraction + 0.999)))
     ranked = sorted(eligible, key=lambda row: (
-        -int(any(page.extraction_method == "ocr" for page in row["canonical"].pages)),
+        -int(row.get("ocr_page_count", 0) > 0),
         -row["privacy"].repair_attempts,
-        -len(row["canonical"].pages),
+        -row.get("page_count", 0),
         row["document"].document_id,
     ))
     if count >= len(ranked):
