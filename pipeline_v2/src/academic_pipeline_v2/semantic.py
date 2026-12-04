@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -14,7 +15,8 @@ from .inference import InferenceBackend
 from .models import (
     CVExtraction, CanonicalDocument, EducationItem, EducationSection, EmploymentItem,
     EmploymentSection, EntityMention, EvidenceSpan, ExtractedField, LetterExtraction,
-    ProposedRelationship, PublicationAuthor, PublicationItem, PublicationSection, ValueStatus,
+    ModelResponse, ProposedRelationship, PublicationAuthor, PublicationItem,
+    PublicationSection, ValueStatus,
 )
 from .prompts import CV_PROMPT, LETTER_PROMPT, REPAIR_PROMPT
 from .util import stable_id
@@ -596,17 +598,36 @@ def _parse_cv(document: CanonicalDocument, raw: RawCV,
 
 def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
                max_tokens: int, maximum_repairs: int,
-               context_length: int = 32768) -> tuple[CVExtraction, dict[str, Any]]:
+               context_length: int = 32768, capture_raw_responses: bool = False,
+               document_time_limit_seconds: float = 600.0,
+               maximum_chunks: int = 40) -> tuple[CVExtraction, dict[str, Any]]:
+    started = time.monotonic()
     inventory = section_inventory(document.text)
     # Dense publication lists expand substantially in the structured response. Keep CV
     # chunks bounded even when the model has a large input context so generation cannot
     # consume the entire output budget before closing the JSON object.
     cv_chunk_chars = max(1000, min(2000, int((context_length - max_tokens - 2048) * 2.5)))
     chunks = _chunks(document.text, cv_chunk_chars)
-    responses = []
-    raw_chunks = []
+    if len(chunks) > maximum_chunks:
+        raise InferenceError("semantic_document_complexity_limit_exceeded")
+    call_count = input_tokens = output_tokens = 0
+    inference_seconds = 0.0
+    raw_responses: list[dict[str, Any]] = []
+    raw: RawCV | None = None
     section_fallback_chunks = 0
+
+    def collect(attempts: list[ModelResponse]) -> None:
+        nonlocal call_count, input_tokens, output_tokens, inference_seconds
+        call_count += len(attempts)
+        input_tokens += sum(row.input_tokens or 0 for row in attempts)
+        output_tokens += sum(row.output_tokens or 0 for row in attempts)
+        inference_seconds += sum(row.latency_seconds for row in attempts)
+        if capture_raw_responses:
+            raw_responses.extend(row.payload for row in attempts)
+
     for offset, chunk in chunks:
+        if time.monotonic() - started > document_time_limit_seconds:
+            raise InferenceError("semantic_document_time_limit_exceeded")
         prompt = CV_PROMPT.format(inventory=json.dumps(inventory, sort_keys=True), text=chunk)
         try:
             validated, attempts = _validated_completion(
@@ -616,43 +637,69 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
                 raise
             validated, attempts = _section_specific_cv_chunk(backend, chunk, max_tokens)
             section_fallback_chunks += 1
-        responses.extend(attempts)
-        raw_chunks.append(RawCV.model_validate(_shift_offsets(validated.model_dump(), offset)))
-    raw = _merge_raw_cv(raw_chunks)
+        if time.monotonic() - started > document_time_limit_seconds:
+            raise InferenceError("semantic_document_time_limit_exceeded")
+        collect(attempts)
+        shifted = RawCV.model_validate(_shift_offsets(validated.model_dump(), offset))
+        raw = shifted if raw is None else _merge_raw_cv([raw, shifted])
+        del attempts, validated, shifted, prompt, chunk
+    if raw is None:
+        raise InferenceError("semantic_document_empty")
     result = _parse_cv(document, raw, inventory)
     repairs = 0
     while len(chunks) == 1 and result.extraction_flags and repairs < maximum_repairs:
         issues = ",".join(result.extraction_flags)
         validated, attempts = _validated_completion(
             backend, "cv", REPAIR_PROMPT.format(issues=issues, text=document.text), RawCV, max_tokens)
-        responses.extend(attempts)
+        collect(attempts)
         candidate = _parse_cv(document, validated, inventory)
         repairs += 1
         if len(candidate.extraction_flags) < len(result.extraction_flags):
             result = candidate
         else:
             break
-    return result, {"calls": len(responses), "repairs": repairs,
-                    "input_tokens": sum(row.input_tokens or 0 for row in responses),
-                    "output_tokens": sum(row.output_tokens or 0 for row in responses),
-                    "inference_seconds": sum(row.latency_seconds for row in responses),
+    return result, {"calls": call_count, "repairs": repairs,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "inference_seconds": inference_seconds,
                     "chunk_count": len(chunks),
                     "section_fallback_chunk_count": section_fallback_chunks,
                     "publication_batch_count": len(chunks) if section_fallback_chunks else 0,
-                    "_raw_responses": [row.payload for row in responses]}
+                    "_raw_responses": raw_responses}
 
 
 def extract_letter(document: CanonicalDocument, backend: InferenceBackend,
-                   max_tokens: int, context_length: int = 32768) -> tuple[LetterExtraction, dict[str, Any]]:
-    responses = []
-    raw_chunks = []
+                   max_tokens: int, context_length: int = 32768,
+                   capture_raw_responses: bool = False,
+                   document_time_limit_seconds: float = 600.0,
+                   maximum_chunks: int = 40) -> tuple[LetterExtraction, dict[str, Any]]:
+    started = time.monotonic()
+    call_count = input_tokens = output_tokens = 0
+    inference_seconds = 0.0
+    raw_responses: list[dict[str, Any]] = []
+    raw: RawLetter | None = None
     letter_chunk_chars = max(8000, min(60000, int((context_length - max_tokens - 2048) * 2.5)))
-    for offset, chunk in _chunks(document.text, letter_chunk_chars):
+    chunks = _chunks(document.text, letter_chunk_chars)
+    if len(chunks) > maximum_chunks:
+        raise InferenceError("semantic_document_complexity_limit_exceeded")
+    for offset, chunk in chunks:
+        if time.monotonic() - started > document_time_limit_seconds:
+            raise InferenceError("semantic_document_time_limit_exceeded")
         validated, attempts = _validated_completion(
             backend, "letter", LETTER_PROMPT.format(text=chunk), RawLetter, max_tokens)
-        responses.extend(attempts)
-        raw_chunks.append(RawLetter.model_validate(_shift_offsets(validated.model_dump(), offset)))
-    raw = _merge_raw_letters(raw_chunks)
+        if time.monotonic() - started > document_time_limit_seconds:
+            raise InferenceError("semantic_document_time_limit_exceeded")
+        call_count += len(attempts)
+        input_tokens += sum(row.input_tokens or 0 for row in attempts)
+        output_tokens += sum(row.output_tokens or 0 for row in attempts)
+        inference_seconds += sum(row.latency_seconds for row in attempts)
+        if capture_raw_responses:
+            raw_responses.extend(row.payload for row in attempts)
+        shifted = RawLetter.model_validate(_shift_offsets(validated.model_dump(), offset))
+        raw = shifted if raw is None else _merge_raw_letters([raw, shifted])
+        del attempts, validated, shifted, chunk
+    if raw is None:
+        raise InferenceError("semantic_document_empty")
     mentions = _mentions(document, raw.mentions)
     mention_by_start = {mention.evidence.start: mention for mention in mentions}
     relationships: list[ProposedRelationship] = []
@@ -675,9 +722,9 @@ def extract_letter(document: CanonicalDocument, backend: InferenceBackend,
         mentions=mentions, relationships=relationships,
         extraction_status=_status(raw.status), model_confidence=raw.model_confidence,
     )
-    return result, {"calls": len(responses), "repairs": 0,
-                    "input_tokens": sum(row.input_tokens or 0 for row in responses),
-                    "output_tokens": sum(row.output_tokens or 0 for row in responses),
-                    "inference_seconds": sum(row.latency_seconds for row in responses),
-                    "chunk_count": len(responses),
-                    "_raw_responses": [row.payload for row in responses]}
+    return result, {"calls": call_count, "repairs": 0,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "inference_seconds": inference_seconds,
+                    "chunk_count": len(chunks),
+                    "_raw_responses": raw_responses}

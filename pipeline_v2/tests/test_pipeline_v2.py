@@ -365,6 +365,21 @@ def test_truncated_cv_uses_bounded_section_contracts() -> None:
     assert all(limit <= 8192 for task, limit in backend.tasks if task != "cv")
 
 
+def test_oversized_cv_is_skipped_before_model_inference() -> None:
+    document = privacy_document("[[PAGE:1]]\n" + ("PUBLICATION|Example entry\n" * 500))
+    document.document_type = DocumentType.CV
+
+    class Backend:
+        def complete(self, task, prompt, schema, max_tokens):
+            raise AssertionError("oversized document must be skipped before inference")
+
+        def close(self):
+            return None
+
+    with pytest.raises(InferenceError, match="semantic_document_complexity_limit_exceeded"):
+        extract_cv(document, Backend(), 16384, 0, 32768, maximum_chunks=1)
+
+
 def test_schema_aware_package_scan_ignores_phone_like_opaque_ids(tmp_path: Path) -> None:
     package = tmp_path / "candidate"
     package.mkdir()

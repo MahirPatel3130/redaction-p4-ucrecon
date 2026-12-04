@@ -317,11 +317,13 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                 result, model_metrics = extract_cv(canonical, backend,
                                                    config.model.cv_max_tokens,
                                                    config.privacy.maximum_repairs,
-                                                   config.model.context_length)
+                                                   config.model.context_length,
+                                                   config.model.store_raw_responses)
             else:
                 result, model_metrics = extract_letter(canonical, backend,
                                                        config.model.letter_max_tokens,
-                                                       config.model.context_length)
+                                                       config.model.context_length,
+                                                       config.model.store_raw_responses)
                 if result.extraction_status.value == "model_failed":
                     raise InferenceError("semantic_model_failed")
             raw_responses = model_metrics.pop("_raw_responses", [])
@@ -379,7 +381,16 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
 
     # Untouched documents always precede repeat failures. This prevents a small set of
     # pathological documents from consuming every resume cycle.
-    semantic_work = new_records + retry_records
+    def semantic_priority(record: DocumentRecord) -> tuple[int, int, str]:
+        # Letters and smaller artifacts produce useful coverage quickly. Large CVs are
+        # attempted later and are bounded inside semantic extraction.
+        canonical_path = store.artifact_path(record.document_id, "canonical")
+        artifact_size = canonical_path.stat().st_size if canonical_path.exists() else 0
+        type_priority = 0 if record.document_type == DocumentType.LETTER else 1
+        return type_priority, artifact_size, record.document_id
+
+    semantic_work = sorted(new_records, key=semantic_priority) + sorted(
+        retry_records, key=semantic_priority)
     attempted = saved = failed = permanent = 0
     LOG.info(
         "Semantic scheduler starting cached=%d new=%d retryable=%d exhausted=%d max_inflight=%d",
