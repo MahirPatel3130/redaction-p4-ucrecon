@@ -43,6 +43,13 @@ LOG = logging.getLogger(__name__)
 
 
 SEMANTIC_MAX_ATTEMPTS = 3
+SEMANTIC_MAX_CV_CHARACTERS = 24000
+CANONICAL_MAX_RECOVERY_ATTEMPTS = 2
+PERMANENT_SEMANTIC_FAILURES = {
+    "canonical_page_unrecoverable",
+    "semantic_document_complexity_limit_exceeded",
+    "semantic_document_time_limit_exceeded",
+}
 
 
 def _release_worker_memory() -> None:
@@ -169,13 +176,22 @@ def extract_stage(config: PipelineConfig, retry_failed: bool = False) -> list[Ca
                 checkpoint.stage_fingerprints["canonical"] = stage_fp
                 store.save_metadata(checkpoint)
                 cached = compatible
-        if cached is not None and (not retry_failed or cached.extraction_status.value != "model_failed"):
-            return cached
+        if cached is not None:
+            recovery_attempts = checkpoint.retry_counts.get("canonical", 0)
+            if (cached.extraction_status.value != "model_failed" or not retry_failed
+                    or recovery_attempts >= CANONICAL_MAX_RECOVERY_ATTEMPTS):
+                return cached
         started = time.monotonic()
         try:
             result = extract_canonical(record, config.ocr)
             checkpoint.timings_seconds["canonical"] = time.monotonic() - started
             store.save_artifact(checkpoint, "canonical", result, stage_fp)
+            if result.extraction_status.value == "model_failed":
+                checkpoint.failure_stage = "canonical"
+                checkpoint.failure_code = "canonical_page_unrecoverable"
+                checkpoint.retry_counts["canonical"] = (
+                    checkpoint.retry_counts.get("canonical", 0) + 1)
+                store.save_metadata(checkpoint)
             atomic_json(protected / "raw_text" / f"{record.document_id}.json", {
                 "document_id": record.document_id, "canonical_text": result.text,
                 "pages": [page.model_dump(mode="json") for page in result.pages],
@@ -298,6 +314,16 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
             LOG.error("Semantic extraction blocked document_id=%s code=%s",
                       record.document_id, "canonical_page_unrecoverable")
             return "permanent_failure", record.document_id, {}
+        if (record.document_type == DocumentType.CV
+                and len(canonical.text) > SEMANTIC_MAX_CV_CHARACTERS):
+            code = "semantic_document_complexity_limit_exceeded"
+            if not (checkpoint.failure_stage == "semantic" and checkpoint.failure_code == code):
+                store.fail(checkpoint, "semantic", code)
+            LOG.error(
+                "Semantic extraction skipped document_id=%s code=%s character_count=%d",
+                record.document_id, code, len(canonical.text),
+            )
+            return "permanent_failure", record.document_id, {}
         stage_fp = _semantic_fingerprint(config, canonical)
         model_type = CVExtraction if record.document_type == DocumentType.CV else LetterExtraction
         cached = store.load_artifact(checkpoint, "semantic", model_type, stage_fp)
@@ -368,7 +394,7 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
                 **checkpoint.metrics.get("semantic", {}), "cached": True,
             }
         elif (checkpoint.failure_stage == "semantic"
-              and checkpoint.failure_code == "canonical_page_unrecoverable"):
+              and checkpoint.failure_code in PERMANENT_SEMANTIC_FAILURES):
             permanent_records.append(record)
         elif checkpoint.failure_stage == "semantic":
             attempts = checkpoint.retry_counts.get("semantic", 0)

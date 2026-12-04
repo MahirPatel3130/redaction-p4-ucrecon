@@ -600,7 +600,7 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
                max_tokens: int, maximum_repairs: int,
                context_length: int = 32768, capture_raw_responses: bool = False,
                document_time_limit_seconds: float = 600.0,
-               maximum_chunks: int = 40) -> tuple[CVExtraction, dict[str, Any]]:
+               maximum_chunks: int = 12) -> tuple[CVExtraction, dict[str, Any]]:
     started = time.monotonic()
     inventory = section_inventory(document.text)
     # Dense publication lists expand substantially in the structured response. Keep CV
