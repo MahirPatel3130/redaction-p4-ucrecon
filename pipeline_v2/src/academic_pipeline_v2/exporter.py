@@ -83,6 +83,22 @@ def public_controlled_field(field: Any, kind: str) -> dict[str, Any]:
     return result
 
 
+def public_section(section: Any, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Export section metadata without allowing model prose to carry an identifier."""
+    reason = section.not_found_reason
+    flags = list(section.validation_flags)
+    if reason and deterministic_spans(str(reason)):
+        reason = None
+        flags = sorted(set(flags + ["unsafe_not_found_reason_suppressed"]))
+    return {
+        "status": section.status.value,
+        "model_confidence": section.model_confidence,
+        "not_found_reason": reason,
+        "validation_flags": flags,
+        "items": items,
+    }
+
+
 def public_cv(extraction: CVExtraction, registry: EntityRegistry,
               applicant_id: str) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     people_by_name = {
@@ -149,21 +165,9 @@ def public_cv(extraction: CVExtraction, registry: EntityRegistry,
     profile = {
         "schema_version": SCHEMA_VERSION, "application_id": extraction.application_id,
         "document_id": extraction.document_id, "person_id": applicant_id,
-        "education": {"status": extraction.education.status.value,
-                      "model_confidence": extraction.education.model_confidence,
-                      "not_found_reason": extraction.education.not_found_reason,
-                      "validation_flags": extraction.education.validation_flags,
-                      "items": education},
-        "employment": {"status": extraction.employment.status.value,
-                       "model_confidence": extraction.employment.model_confidence,
-                       "not_found_reason": extraction.employment.not_found_reason,
-                       "validation_flags": extraction.employment.validation_flags,
-                       "items": employment},
-        "publications": {"status": extraction.publications.status.value,
-                        "model_confidence": extraction.publications.model_confidence,
-                        "not_found_reason": extraction.publications.not_found_reason,
-                        "validation_flags": extraction.publications.validation_flags,
-                        "items": publications},
+        "education": public_section(extraction.education, education),
+        "employment": public_section(extraction.employment, employment),
+        "publications": public_section(extraction.publications, publications),
         "research_fields": [public_field(row) for row in extraction.research_fields],
         "research_methods": [public_field(row) for row in extraction.research_methods],
         "extraction_flags": extraction.extraction_flags,
@@ -307,6 +311,18 @@ def _package_leak_report(root: Path, protected_redactions: list[Any]) -> dict[st
                     if not OPAQUE_ID_PATTERN.fullmatch(value):
                         findings.append("invalid_opaque_join_id")
                     return
+                # CSV represents nested structured fields as JSON strings. Parse
+                # those values before scanning so decimal confidence values are
+                # treated as numbers rather than phone-like digit sequences.
+                stripped = value.strip()
+                if stripped.startswith(("{", "[")):
+                    try:
+                        nested = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        nested = None
+                    if isinstance(nested, (dict, list)):
+                        scan(nested, key)
+                        return
                 masked = PLACEHOLDER_PATTERN.sub(" ", value)
                 if deterministic_spans(masked):
                     findings.append("deterministic_identifier_in_package")

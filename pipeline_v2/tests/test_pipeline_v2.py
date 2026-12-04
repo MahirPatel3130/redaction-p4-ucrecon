@@ -236,6 +236,19 @@ def test_public_semantic_field_suppresses_direct_identifier() -> None:
     assert "deterministic_identifier_suppressed" in exported["validation_flags"]
 
 
+def test_csv_nested_confidence_is_not_misclassified_as_phone(tmp_path: Path) -> None:
+    package = tmp_path / "candidate"
+    package.mkdir()
+    nested = json.dumps({"value": "journal_article", "status": "found",
+                         "model_confidence": 0.1234567890123456,
+                         "validation_flags": []})
+    with (package / "publications.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, ["publication_type"])
+        writer.writeheader()
+        writer.writerow({"publication_type": nested})
+    assert _package_leaks(package, []) == []
+
+
 def test_package_leak_scan_rejects_complete_protected_alias(tmp_path: Path) -> None:
     package = tmp_path / "candidate"
     package.mkdir()
