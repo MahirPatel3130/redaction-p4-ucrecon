@@ -590,20 +590,9 @@ def release_candidate(output_root: Path, approval: dict[str, Any]) -> Path:
 
 def validate_candidate_package(output_root: Path) -> dict[str, Any]:
     candidate = output_root / "researcher_candidate"
-    protected_redactions = output_root / "protected" / "redactions.jsonl"
     if not candidate.is_dir() or not (candidate / "manifest.json").exists():
         raise ReleaseError("candidate_package_missing")
-    redactions: list[dict[str, Any]] = []
-    if protected_redactions.exists():
-        # Read physical JSONL records. Unicode line-separator characters may
-        # legitimately occur inside protected text values.
-        with protected_redactions.open(encoding="utf-8", errors="strict",
-                                        newline="") as handle:
-            for line in handle:
-                if line.strip():
-                    row = json.loads(line)
-                    if isinstance(row, dict):
-                        redactions.append(row)
+    redactions = _current_protected_redactions(output_root)
     leaks = _package_leaks(candidate, redactions)
     if leaks:
         raise ReleaseError("candidate_package_privacy_validation_failed")
@@ -622,3 +611,39 @@ def validate_candidate_package(output_root: Path) -> dict[str, Any]:
                 raise ReleaseError("relationship_foreign_key_failed")
     return {"status": "valid", "file_count": len(manifest.get("files", {})),
             "entity_count": len(entities)}
+
+
+def _current_protected_redactions(output_root: Path) -> list[dict[str, Any]]:
+    """Return the redactions belonging to the current privacy artifacts.
+
+    ``protected/redactions.jsonl`` is an append-only audit ledger and can contain
+    superseded detections from earlier repair attempts.  Candidate export is
+    built from the current per-document privacy artifacts, so independent
+    validation must use the same snapshot.  The ledger remains a compatibility
+    fallback for older runs without checkpoint privacy artifacts.
+    """
+    redactions: list[dict[str, Any]] = []
+    privacy_paths = sorted(
+        (output_root / "protected" / "checkpoints").glob("*/privacy.json")
+    )
+    if privacy_paths:
+        for path in privacy_paths:
+            payload = json.loads(path.read_text(encoding="utf-8", errors="strict"))
+            rows = payload.get("redactions", []) if isinstance(payload, dict) else []
+            if not isinstance(rows, list):
+                raise ReleaseError("invalid_current_privacy_artifact")
+            redactions.extend(row for row in rows if isinstance(row, dict))
+        return redactions
+
+    protected_redactions = output_root / "protected" / "redactions.jsonl"
+    if protected_redactions.exists():
+        # Read physical JSONL records. Unicode line-separator characters may
+        # legitimately occur inside protected text values.
+        with protected_redactions.open(encoding="utf-8", errors="strict",
+                                        newline="") as handle:
+            for line in handle:
+                if line.strip():
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        redactions.append(row)
+    return redactions

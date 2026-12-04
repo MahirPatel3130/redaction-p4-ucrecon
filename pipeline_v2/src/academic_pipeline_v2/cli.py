@@ -109,7 +109,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
         return 0
     except Exception as exc:
-        logging.error("Command failed command=%s error=%s", args.command, type(exc).__name__)
+        # Project exceptions contain non-sensitive symbolic codes.  Exposing
+        # those codes prevents blind retries while arbitrary exception details
+        # remain excluded from logs.
+        safe_code = str(exc) if exc.__class__.__module__.startswith(
+            "academic_pipeline_v2"
+        ) else type(exc).__name__
+        logging.error("Command failed command=%s error=%s code=%s",
+                      args.command, type(exc).__name__, safe_code)
         return 1
 
 

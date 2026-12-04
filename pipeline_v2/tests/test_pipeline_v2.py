@@ -314,6 +314,39 @@ def test_independent_candidate_validation_preserves_redaction_document_scope(
     assert validate_candidate_package(tmp_path)["status"] == "valid"
 
 
+def test_independent_validation_uses_current_privacy_snapshot_not_stale_ledger(
+        tmp_path: Path) -> None:
+    candidate = tmp_path / "researcher_candidate"
+    protected = tmp_path / "protected"
+    checkpoint = protected / "checkpoints" / "document_aaaaaaaa"
+    candidate.mkdir(parents=True); checkpoint.mkdir(parents=True)
+    (candidate / "recommendation_letters.jsonl").write_text(
+        '{"document_id":"document_aaaaaaaa","text":"Economics is relevant."}\n',
+        encoding="utf-8",
+    )
+    (candidate / "entities.csv").write_text(
+        "entity_id,entity_type,document_count,application_count\n",
+        encoding="utf-8",
+    )
+    (candidate / "relationships.csv").write_text(
+        "relationship_id,relationship_type,source_id,target_id,application_id,"
+        "document_id,confidence,validation_status\n",
+        encoding="utf-8",
+    )
+    files = {path.name: sha256_file(path) for path in candidate.iterdir()}
+    (candidate / "manifest.json").write_text(
+        json.dumps({"files": files}), encoding="utf-8")
+    # Historical audit entry was superseded by the current clean artifact.
+    (protected / "redactions.jsonl").write_text(
+        json.dumps({"document_id": "document_aaaaaaaa", "text": "Economics"}) + "\n",
+        encoding="utf-8",
+    )
+    (checkpoint / "privacy.json").write_text(
+        json.dumps({"privacy": {}, "redactions": []}), encoding="utf-8")
+
+    assert validate_candidate_package(tmp_path)["status"] == "valid"
+
+
 class FakeOCR:
     def extract(self, page: object, dpi: int):
         return [("Scanned Applicant Alice", (10.0, 10.0, 200.0, 30.0), 0.99)]
