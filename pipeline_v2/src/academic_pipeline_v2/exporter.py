@@ -172,8 +172,14 @@ def public_cv(extraction: CVExtraction, registry: EntityRegistry,
         "research_methods": [public_field(row) for row in extraction.research_methods],
         "extraction_flags": extraction.extraction_flags,
     }
-    return profile, {"education": education, "employment": employment,
-                     "publications": publications, "publication_authors": authors}
+    profile = _sanitize_structured_research_value(profile)
+    normalized = {
+        "education": _sanitize_structured_research_value(education),
+        "employment": _sanitize_structured_research_value(employment),
+        "publications": _sanitize_structured_research_value(publications),
+        "publication_authors": _sanitize_structured_research_value(authors),
+    }
+    return profile, normalized
 
 
 def _atomic_directory(target: Path, build: Any) -> None:
@@ -199,6 +205,25 @@ ID_FIELDS = {
     "work_id", "education_id", "employment_id", "publication_id", "relationship_id",
     "source_id", "target_id", "recommender_person_id", "applicant_person_id",
 }
+
+
+def _sanitize_structured_research_value(value: Any, key: str | None = None) -> Any:
+    """Remove direct identifiers from structured research values as a final export boundary.
+
+    Join IDs are format-validated separately. Protected source/extraction artifacts remain
+    unchanged; only the researcher-facing optional leaf is suppressed.
+    """
+    if isinstance(value, dict):
+        return {child_key: _sanitize_structured_research_value(child, str(child_key))
+                for child_key, child in value.items()}
+    if isinstance(value, list):
+        rows = [_sanitize_structured_research_value(child, key) for child in value]
+        return [child for child in rows if child is not None]
+    if isinstance(value, str) and value and key not in ID_FIELDS:
+        masked = PLACEHOLDER_PATTERN.sub(" ", value)
+        if deterministic_spans(masked):
+            return None
+    return value
 
 
 def _alias_present(text: str, alias: str) -> bool:

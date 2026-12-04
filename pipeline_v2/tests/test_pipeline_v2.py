@@ -16,7 +16,8 @@ from pydantic import ValidationError
 from academic_pipeline_v2.audit import build_privacy_audit
 from academic_pipeline_v2.config import ModelConfig, NERConfig, PipelineConfig
 from academic_pipeline_v2.exporter import (
-    _alias_present, _package_leaks, public_controlled_field, public_field,
+    _alias_present, _package_leaks, _sanitize_structured_research_value,
+    public_controlled_field, public_field,
     validate_candidate_package,
 )
 from academic_pipeline_v2.evaluation import evaluate_run
@@ -247,6 +248,18 @@ def test_csv_nested_confidence_is_not_misclassified_as_phone(tmp_path: Path) -> 
         writer.writeheader()
         writer.writerow({"publication_type": nested})
     assert _package_leaks(package, []) == []
+
+
+def test_structured_export_boundary_suppresses_nested_identifier() -> None:
+    payload = {
+        "publication_id": "publication_abcdef1234567890",
+        "publication_year": {"value": "doi:10.1234/unsafe", "status": "found"},
+        "validation_flags": ["safe_flag", "contact@example.edu"],
+    }
+    sanitized = _sanitize_structured_research_value(payload)
+    assert sanitized["publication_id"] == payload["publication_id"]
+    assert sanitized["publication_year"]["value"] is None
+    assert sanitized["validation_flags"] == ["safe_flag"]
 
 
 def test_package_leak_scan_rejects_complete_protected_alias(tmp_path: Path) -> None:
