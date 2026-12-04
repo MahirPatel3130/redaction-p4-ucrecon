@@ -458,7 +458,14 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
         entities = registry.public_entities()
         write_csv(root / "entities.csv",
                   ["entity_id", "entity_type", "document_count", "application_count"], entities)
-        relationships = registry.public_relationships(released_ids)
+        exported_entity_ids = {str(row["entity_id"]) for row in entities}
+        relationship_candidates = registry.public_relationships(released_ids)
+        relationships = [
+            row for row in relationship_candidates
+            if str(row["source_id"]) in exported_entity_ids
+            and str(row["target_id"]) in exported_entity_ids
+        ]
+        excluded_relationship_count = len(relationship_candidates) - len(relationships)
         write_csv(root / "relationships.csv",
                   ["relationship_id", "relationship_type", "source_id", "target_id",
                    "application_id", "document_id", "confidence", "validation_status"], relationships)
@@ -484,6 +491,8 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                 row["privacy"].release_status == "review_required" for row in processed),
             "withheld_document_count": sum(
                 row["privacy"].release_status == "withheld" for row in processed),
+            "relationship_count": len(relationships),
+            "excluded_dangling_relationship_count": excluded_relationship_count,
         }
         atomic_json(root / "quality_summary.json", summary, 0o644)
         atomic_write(root / "README.md", RESEARCHER_README, 0o644)

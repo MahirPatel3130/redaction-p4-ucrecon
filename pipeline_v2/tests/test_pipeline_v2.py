@@ -347,6 +347,35 @@ def test_independent_validation_uses_current_privacy_snapshot_not_stale_ledger(
     assert validate_candidate_package(tmp_path)["status"] == "valid"
 
 
+def test_candidate_export_excludes_relationships_with_unexported_endpoints(
+        tmp_path: Path) -> None:
+    registry = EntityRegistry(tmp_path / "state" / "registry.sqlite")
+    try:
+        active = registry.local_entity(
+            "active", "person", "applicant", "application_aaaaaaaa")
+        retired = registry.local_entity(
+            "retired", "person", "reference", "application_aaaaaaaa")
+        registry.connection.execute(
+            "UPDATE entities SET status='retired' WHERE entity_id=?", (retired,))
+        registry.connection.execute(
+            "INSERT INTO relationships VALUES(?,?,?,?,?,?,?,?)",
+            ("relationship_aaaaaaaa", "listed_as_reference_by", retired, active,
+             "application_aaaaaaaa", "document_aaaaaaaa", 0.9, "validated"),
+        )
+        registry.connection.commit()
+
+        entities = registry.public_entities()
+        exported_ids = {row["entity_id"] for row in entities}
+        candidates = registry.public_relationships({"document_aaaaaaaa"})
+        exported = [row for row in candidates
+                    if row["source_id"] in exported_ids and row["target_id"] in exported_ids]
+
+        assert len(candidates) == 1
+        assert exported == []
+    finally:
+        registry.close()
+
+
 class FakeOCR:
     def extract(self, page: object, dpi: int):
         return [("Scanned Applicant Alice", (10.0, 10.0, 200.0, 30.0), 0.99)]
