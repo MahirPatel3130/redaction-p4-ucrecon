@@ -16,7 +16,8 @@ from pydantic import ValidationError
 from academic_pipeline_v2.audit import build_privacy_audit
 from academic_pipeline_v2.config import ModelConfig, NERConfig, PipelineConfig
 from academic_pipeline_v2.exporter import (
-    _alias_present, _package_leaks, public_controlled_field, validate_candidate_package,
+    _alias_present, _package_leaks, public_controlled_field, public_field,
+    validate_candidate_package,
 )
 from academic_pipeline_v2.evaluation import evaluate_run
 from academic_pipeline_v2.extraction import extract_canonical
@@ -212,6 +213,27 @@ def test_package_leak_scan_uses_token_boundaries_and_masks_opaque_ids(tmp_path: 
     (package / "data.jsonl").write_text(
         '{"text":"Contact alice@example.edu"}\n', encoding="utf-8")
     assert "deterministic_identifier_in_package" in _package_leaks(package, [])
+
+
+def test_jsonl_validator_preserves_unicode_line_separator_inside_text(tmp_path: Path) -> None:
+    package = tmp_path / "candidate"
+    package.mkdir()
+    write_jsonl = package / "recommendation_letters.jsonl"
+    write_jsonl.write_text(
+        json.dumps({"document_id": "document_aaaaaaaa", "text": "First\u2028Second"},
+                   ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    assert _package_leaks(package, []) == []
+
+
+def test_public_semantic_field_suppresses_direct_identifier() -> None:
+    unsafe = ExtractedField(value="author@example.edu", status=ValueStatus.FOUND,
+                            model_confidence=0.92)
+    exported = public_field(unsafe)
+    assert exported["value"] is None
+    assert exported["status"] == "uncertain"
+    assert "deterministic_identifier_suppressed" in exported["validation_flags"]
 
 
 def test_package_leak_scan_rejects_complete_protected_alias(tmp_path: Path) -> None:

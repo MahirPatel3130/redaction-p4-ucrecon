@@ -38,9 +38,18 @@ def public_field(field: Any, transform: Any = None) -> dict[str, Any]:
     value = field.value
     if transform and value is not None:
         value = transform(value)
-    return {"value": value, "status": field.status.value,
+    flags = list(field.validation_flags)
+    status = field.status.value
+    # Semantic fields are optional research values, never a channel for direct
+    # identifiers. Preserve the protected extraction while suppressing an unsafe
+    # researcher-facing value deterministically.
+    if value is not None and deterministic_spans(str(value)):
+        value = None
+        status = "uncertain"
+        flags = sorted(set(flags + ["deterministic_identifier_suppressed"]))
+    return {"value": value, "status": status,
             "model_confidence": field.model_confidence,
-            "validation_flags": field.validation_flags}
+            "validation_flags": flags}
 
 
 CONTROLLED_VALUES = {
@@ -218,15 +227,16 @@ def _protected_values(redactions: list[Any]) -> list[str]:
 def _letter_rows(path: Path) -> list[dict[str, Any]]:
     """Parse researcher-visible letter rows, excluding JSON syntax from privacy matching."""
     rows: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if not line.strip():
-            continue
-        try:
-            payload = json.loads(line)
-        except json.JSONDecodeError:
-            return [{"document_id": None, "text": line}]
-        rows.append(payload if isinstance(payload, dict) else {
-            "document_id": None, "text": str(payload)})
+    with path.open(encoding="utf-8", errors="strict", newline="") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                payload = json.loads(line)
+            except json.JSONDecodeError:
+                return [{"document_id": None, "text": line}]
+            rows.append(payload if isinstance(payload, dict) else {
+                "document_id": None, "text": str(payload)})
     return rows
 
 
@@ -266,12 +276,16 @@ def _package_leak_report(root: Path, protected_redactions: list[Any]) -> dict[st
         findings: list[str] = []
         rows: list[Any] = []
         if path.suffix == ".jsonl":
-            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.strip():
-                    try:
-                        rows.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        findings.append("invalid_research_jsonl")
+            # Iterate physical LF-delimited records. str.splitlines() also splits on
+            # Unicode U+0085/U+2028/U+2029 characters that may legitimately occur
+            # inside a JSON string and therefore corrupts otherwise valid JSONL.
+            with path.open(encoding="utf-8", errors="strict", newline="") as handle:
+                for line in handle:
+                    if line.strip():
+                        try:
+                            rows.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            findings.append("invalid_research_jsonl")
         elif path.suffix == ".json":
             try:
                 rows.append(json.loads(path.read_text(encoding="utf-8", errors="ignore")))
