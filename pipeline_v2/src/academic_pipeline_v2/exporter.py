@@ -489,14 +489,16 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
         atomic_write(root / "README.md", RESEARCHER_README, 0o644)
         report = _package_leak_report(root, protected_redactions)
         leaks = sorted({finding for findings in report.values() for finding in findings})
+        validation_report = (output_root / "protected" / "qa_reports" /
+                             "package_export_validation.json")
         if leaks:
-            atomic_json(output_root / "protected" / "qa_reports" /
-                        "package_export_validation.json", {
+            atomic_json(validation_report, {
                             "schema_version": SCHEMA_VERSION,
                             "status": "failed",
                             "findings_by_file": report,
                         }, 0o600)
             raise ReleaseError("candidate_package_privacy_validation_failed")
+        validation_report.unlink(missing_ok=True)
         files = {path.relative_to(root).as_posix(): sha256_file(path)
                  for path in root.rglob("*") if path.is_file()}
         atomic_json(root / "manifest.json", {
@@ -593,11 +595,15 @@ def validate_candidate_package(output_root: Path) -> dict[str, Any]:
         raise ReleaseError("candidate_package_missing")
     redactions: list[dict[str, Any]] = []
     if protected_redactions.exists():
-        for line in protected_redactions.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                row = json.loads(line)
-                if isinstance(row, dict):
-                    redactions.append(row)
+        # Read physical JSONL records. Unicode line-separator characters may
+        # legitimately occur inside protected text values.
+        with protected_redactions.open(encoding="utf-8", errors="strict",
+                                        newline="") as handle:
+            for line in handle:
+                if line.strip():
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        redactions.append(row)
     leaks = _package_leaks(candidate, redactions)
     if leaks:
         raise ReleaseError("candidate_package_privacy_validation_failed")

@@ -307,7 +307,8 @@ def test_independent_candidate_validation_preserves_redaction_document_scope(
     (candidate / "manifest.json").write_text(
         json.dumps({"files": files}), encoding="utf-8")
     (protected / "redactions.jsonl").write_text(
-        '{"document_id":"document_bbbbbbbb","text":"Economics"}\n',
+        json.dumps({"document_id": "document_bbbbbbbb",
+                    "text": "Economics\u2028research"}, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     assert validate_candidate_package(tmp_path)["status"] == "valid"
