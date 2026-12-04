@@ -291,10 +291,15 @@ def _load_semantic_artifact(config: PipelineConfig, store: CheckpointStore,
                                _semantic_fingerprint(config, canonical))
 
 
-def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[str, Any]:
+def process_stage(config: PipelineConfig, retry_failed: bool = False,
+                  semantic_ready_only: bool = False) -> dict[str, Any]:
     protected, metrics = prepare(config)
     applications, documents = load_inventory(config)
-    extract_stage(config, retry_failed=retry_failed)
+    # Delivery-first mode intentionally freezes canonical and semantic state. It exists so
+    # an expensive or pathological semantic tail cannot prevent privacy validation and
+    # packaging of documents that already have compatible semantic artifacts.
+    if not semantic_ready_only:
+        extract_stage(config, retry_failed=retry_failed)
     canonicals = _load_canonicals(config, documents)
     store = CheckpointStore(protected, config.cache_fingerprint())
     backend = create_backend(config.model)
@@ -415,9 +420,15 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False) -> dict[st
         type_priority = 0 if record.document_type == DocumentType.LETTER else 1
         return type_priority, artifact_size, record.document_id
 
-    semantic_work = sorted(new_records, key=semantic_priority) + sorted(
-        retry_records, key=semantic_priority)
+    semantic_work = ([] if semantic_ready_only else
+                     sorted(new_records, key=semantic_priority) +
+                     sorted(retry_records, key=semantic_priority))
     attempted = saved = failed = permanent = 0
+    if semantic_ready_only:
+        LOG.info(
+            "Privacy-ready mode semantic calls disabled cached=%d excluded=%d",
+            len(semantic_ids), len(new_records) + len(retry_records) + len(permanent_records),
+        )
     LOG.info(
         "Semantic scheduler starting cached=%d new=%d retryable=%d exhausted=%d max_inflight=%d",
         len(semantic_ids), len(new_records), len(retry_records), len(permanent_records),

@@ -158,6 +158,17 @@ After interruption, or to retry only failed/withheld stages:
 academic-pipeline-v2 resume --config /protected/v2/config.yaml
 ```
 
+To finish privacy validation and packaging for documents that already have compatible semantic
+artifacts, without making any new semantic extraction calls:
+
+```bash
+academic-pipeline-v2 privacy-ready --config /protected/v2/config.yaml
+```
+
+This delivery-first mode is checkpoint-safe. Documents without a completed semantic artifact are
+included in quality metadata as withheld and can be recovered later with `resume`; they cannot block
+privacy processing of the completed set.
+
 Validated compatible checkpoints are reused. Failed canonical/semantic stages and withheld or
 review-required privacy stages are retried. Changing the NER backend, model path, threshold, or
 candidate batch size invalidates only privacy artifacts; canonical and semantic artifacts remain

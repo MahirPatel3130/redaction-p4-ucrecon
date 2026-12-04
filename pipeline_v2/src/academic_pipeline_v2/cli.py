@@ -23,8 +23,8 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--log-level", default="INFO",
                       choices=("DEBUG", "INFO", "WARNING", "ERROR"))
     commands = root.add_subparsers(dest="command", required=True)
-    for name in ("inventory", "extract", "process", "resume", "status", "evaluate",
-                 "validate-release"):
+    for name in ("inventory", "extract", "process", "resume", "privacy-ready", "status",
+                 "evaluate", "validate-release"):
         command = commands.add_parser(name)
         command.add_argument("--config", type=Path, required=True)
     export = commands.add_parser("export")
@@ -80,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
             result = process_stage(config, retry_failed=False)
         elif args.command == "resume":
             result = process_stage(config, retry_failed=True)
+        elif args.command == "privacy-ready":
+            result = process_stage(config, retry_failed=False, semantic_ready_only=True)
         elif args.command == "status":
             result = status_stage(config)
         elif args.command == "evaluate":

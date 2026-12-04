@@ -494,6 +494,44 @@ def test_resume_reuses_released_checkpoints(tmp_path: Path) -> None:
                       (config.output_root / "protected" / "checkpoints").rglob("semantic.json")}
 
 
+def test_privacy_ready_never_runs_semantic_for_incomplete_documents(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = config_for(tmp_path)
+    _, documents = inventory_stage(config)
+    first = process_stage(config)
+    assert first["failed_document_count"] == 0
+
+    missing = next(record for record in documents if record.document_type == DocumentType.CV)
+    store = CheckpointStore(config.output_root / "protected", config.cache_fingerprint())
+    checkpoint = store.load_metadata(missing)
+    for stage in ("semantic", "privacy"):
+        store.artifact_path(missing.document_id, stage).unlink(missing_ok=True)
+        checkpoint.stages.pop(stage, None)
+        checkpoint.stage_fingerprints.pop(stage, None)
+        checkpoint.artifact_checksums.pop(stage, None)
+    store.save_metadata(checkpoint)
+
+    existing = {
+        path: path.stat().st_mtime_ns
+        for path in (config.output_root / "protected" / "checkpoints").rglob("semantic.json")
+    }
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("privacy-ready must not invoke semantic extraction")
+
+    monkeypatch.setattr("academic_pipeline_v2.pipeline.extract_cv", forbidden)
+    monkeypatch.setattr("academic_pipeline_v2.pipeline.extract_letter", forbidden)
+    summary = process_stage(config, semantic_ready_only=True)
+
+    assert summary["document_count"] == len(documents)
+    assert summary["failed_document_count"] == 1
+    assert summary["released_document_count"] == len(documents) - 1
+    assert existing == {
+        path: path.stat().st_mtime_ns
+        for path in (config.output_root / "protected" / "checkpoints").rglob("semantic.json")
+    }
+
+
 def test_compatible_legacy_canonical_is_promoted_without_model_rerun(tmp_path: Path) -> None:
     config = config_for(tmp_path)
     _, documents = inventory_stage(config)
