@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -37,16 +38,38 @@ def move_incomplete(path: Path) -> None:
 def main() -> int:
     args = parse_args()
     selection = args.smoke_input / "selection.json"
+    if selection.is_file():
+        payload = json.loads(selection.read_text(encoding="utf-8"))
+        selected = payload.get("applications", [])
+        malformed = any(
+            str(row.get("application", "")).startswith("recruitment_")
+            for row in selected
+        )
+        if malformed:
+            move_incomplete(args.smoke_input)
+            selection = args.smoke_input / "selection.json"
     if args.smoke_input.exists() and not selection.is_file():
         move_incomplete(args.smoke_input)
     if not selection.is_file():
         helper = Path(__file__).with_name("create_stratified_smoke.py")
-        subprocess.run(
+        recruitment_roots = sorted(
+            path for path in args.data_root.iterdir()
+            if path.is_dir() and path.name.startswith("recruitment_")
+        )
+        if not recruitment_roots:
+            raise SystemExit("no_source_recruitment_roots_found")
+        command = ["python", str(helper)]
+        for root in recruitment_roots:
+            command.extend(["--input-root", str(root)])
+        command.extend(
             [
-                "python", str(helper), "--input-root", str(args.data_root),
-                "--output-root", str(args.smoke_input), "--count", str(args.count),
+                "--output-root", str(args.smoke_input),
+                "--count", str(args.count),
                 "--previous-run", str(args.previous_run),
-            ],
+            ]
+        )
+        subprocess.run(
+            command,
             check=True,
         )
 
