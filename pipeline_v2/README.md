@@ -128,6 +128,26 @@ privacy validated.
 Paths are configuration-relative when not absolute. Do not commit production configuration if it
 contains protected paths.
 
+## Mac remote control (no command relaying)
+
+After cloning this repository on a trusted Mac, set the path to its private SSH key once:
+
+```bash
+export UCR_SSH_KEY="$HOME/.ssh/ucr_private_key"
+```
+
+Then control the restricted server directly from the Mac:
+
+```bash
+bash pipeline_v2/scripts/ucr_remote.sh smoke
+bash pipeline_v2/scripts/ucr_remote.sh status
+bash pipeline_v2/scripts/ucr_remote.sh logs
+bash pipeline_v2/scripts/ucr_remote.sh check
+```
+
+The controller sends commands over SSH but never copies the key or protected data into Git.
+Override the defaults with `UCR_REMOTE_HOST`, `UCR_REMOTE_USER`, or `UCR_REMOTE_REPO` when needed.
+
 ## Normal workflow
 
 ```bash
