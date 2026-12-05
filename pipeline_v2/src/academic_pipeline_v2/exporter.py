@@ -40,15 +40,19 @@ def public_field(field: Any, transform: Any = None) -> dict[str, Any]:
         value = transform(value)
     flags = list(field.validation_flags)
     status = field.status.value
+    null_reason = field.null_reason
     # Semantic fields are optional research values, never a channel for direct
     # identifiers. Preserve the protected extraction while suppressing an unsafe
     # researcher-facing value deterministically.
     if value is not None and deterministic_spans(str(value)):
         value = None
         status = "uncertain"
+        null_reason = "ungrounded_value_rejected"
         flags = sorted(set(flags + ["deterministic_identifier_suppressed"]))
     return {"value": value, "status": status,
             "model_confidence": field.model_confidence,
+            "confidence_source": field.confidence_source,
+            "null_reason": null_reason,
             "validation_flags": flags}
 
 
@@ -70,8 +74,9 @@ CONTROLLED_VALUES = {
 
 def public_controlled_field(field: Any, kind: str) -> dict[str, Any]:
     """Suppress malformed optional categories without discarding protected evidence."""
+    original_value = field.value
     result = public_field(field)
-    value = result["value"]
+    value = original_value
     normalized = normalized_key(str(value)).replace(" ", "_") if value is not None else None
     invalid = bool(value is not None and (
         deterministic_spans(str(value)) or normalized not in CONTROLLED_VALUES[kind]))
@@ -80,6 +85,7 @@ def public_controlled_field(field: Any, kind: str) -> dict[str, Any]:
         result["status"] = "uncertain"
         result["validation_flags"] = sorted(set(
             list(result["validation_flags"]) + ["invalid_controlled_value_suppressed"]))
+        result["null_reason"] = "invalid_controlled_value"
     return result
 
 
@@ -93,14 +99,39 @@ def public_section(section: Any, items: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "status": section.status.value,
         "model_confidence": section.model_confidence,
+        "confidence_source": "model" if section.model_confidence is not None else "none",
+        "null_reason": ({"not_found": "source_absent", "model_failed": "model_failed",
+                         "uncertain": "ungrounded_value_rejected"}
+                        .get(section.status.value)),
         "not_found_reason": reason,
         "validation_flags": flags,
         "items": items,
     }
 
 
+def _flat_field(prefix: str, value: dict[str, Any]) -> dict[str, Any]:
+    return {
+        f"{prefix}_value": value.get("value"),
+        f"{prefix}_status": value.get("status"),
+        f"{prefix}_model_confidence": value.get("model_confidence"),
+        f"{prefix}_confidence_source": value.get("confidence_source"),
+        f"{prefix}_null_reason": value.get("null_reason"),
+        f"{prefix}_validation_flags": value.get("validation_flags", []),
+    }
+
+
+def _link_fields(prefix: str, entity_id: str | None, source_present: bool) -> dict[str, Any]:
+    return {
+        f"{prefix}_status": ("resolved" if entity_id else
+                             "unresolved" if source_present else "not_found"),
+        f"{prefix}_null_reason": (None if entity_id else
+                                  "identity_unresolved" if source_present else "source_absent"),
+    }
+
+
 def public_cv(extraction: CVExtraction, registry: EntityRegistry,
-              applicant_id: str) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+              applicant_id: str, cv_version_index: int | None,
+              is_primary_cv: bool) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     people_by_name = {
         normalized_key(mention.text): mention.resolved_entity_id
         for mention in extraction.mentions
@@ -113,12 +144,14 @@ def public_cv(extraction: CVExtraction, registry: EntityRegistry,
         education.append({
             "education_id": item.item_id, "application_id": extraction.application_id,
             "document_id": extraction.document_id, "person_id": applicant_id,
-            "organization_id": org_id,
-            "degree_type": public_controlled_field(item.degree_type, "degree_type"),
-            "academic_field": public_field(item.field),
-            "start_period": public_field(item.start_year, five_year_bucket),
-            "end_period": public_field(item.end_year, five_year_bucket),
-            "graduation_period": public_field(item.graduation_year, five_year_bucket),
+            "organization_id": org_id, "cv_version_index": cv_version_index,
+            "is_primary_cv": is_primary_cv,
+            **_link_fields("organization_id", org_id, item.institution.value is not None),
+            **_flat_field("degree_type", public_controlled_field(item.degree_type, "degree_type")),
+            **_flat_field("academic_field", public_field(item.field)),
+            **_flat_field("start_period", public_field(item.start_year, five_year_bucket)),
+            **_flat_field("end_period", public_field(item.end_year, five_year_bucket)),
+            **_flat_field("graduation_period", public_field(item.graduation_year, five_year_bucket)),
             "item_model_confidence": item.item_model_confidence,
         })
     employment: list[dict[str, Any]] = []
@@ -128,11 +161,13 @@ def public_cv(extraction: CVExtraction, registry: EntityRegistry,
         employment.append({
             "employment_id": item.item_id, "application_id": extraction.application_id,
             "document_id": extraction.document_id, "person_id": applicant_id,
-            "organization_id": org_id,
-            "job_category": public_controlled_field(item.job_category, "job_category"),
-            "position_type": public_controlled_field(item.position_type, "position_type"),
-            "start_period": public_field(item.start_date, five_year_bucket),
-            "end_period": public_field(item.end_date, five_year_bucket),
+            "organization_id": org_id, "cv_version_index": cv_version_index,
+            "is_primary_cv": is_primary_cv,
+            **_link_fields("organization_id", org_id, item.organization.value is not None),
+            **_flat_field("job_category", public_controlled_field(item.job_category, "job_category")),
+            **_flat_field("position_type", public_controlled_field(item.position_type, "position_type")),
+            **_flat_field("start_period", public_field(item.start_date, five_year_bucket)),
+            **_flat_field("end_period", public_field(item.end_date, five_year_bucket)),
             "item_model_confidence": item.item_model_confidence,
         })
     publications: list[dict[str, Any]] = []
@@ -147,10 +182,13 @@ def public_cv(extraction: CVExtraction, registry: EntityRegistry,
         publications.append({
             "publication_id": publication_id, "application_id": extraction.application_id,
             "document_id": extraction.document_id, "work_id": work_id,
-            "venue_organization_id": venue_id,
-            "publication_type": public_controlled_field(
-                item.publication_type, "publication_type"),
-            "publication_year": public_field(item.year),
+            "venue_organization_id": venue_id, "cv_version_index": cv_version_index,
+            "is_primary_cv": is_primary_cv,
+            **_link_fields("work_id", work_id, item.title.value is not None),
+            **_link_fields("venue_organization_id", venue_id, item.venue.value is not None),
+            **_flat_field("publication_type", public_controlled_field(
+                item.publication_type, "publication_type")),
+            **_flat_field("publication_year", public_field(item.year)),
             "item_model_confidence": item.item_model_confidence,
         })
         for author in item.authors:
@@ -165,6 +203,7 @@ def public_cv(extraction: CVExtraction, registry: EntityRegistry,
     profile = {
         "schema_version": SCHEMA_VERSION, "application_id": extraction.application_id,
         "document_id": extraction.document_id, "person_id": applicant_id,
+        "cv_version_index": cv_version_index, "is_primary_cv": is_primary_cv,
         "education": public_section(extraction.education, education),
         "employment": public_section(extraction.employment, employment),
         "publications": public_section(extraction.publications, publications),
@@ -202,8 +241,10 @@ OPAQUE_ID_PATTERN = re.compile(
 PLACEHOLDER_PATTERN = re.compile(r"\[\[[^\]]+\]\]")
 ID_FIELDS = {
     "application_id", "document_id", "entity_id", "person_id", "organization_id",
-    "work_id", "education_id", "employment_id", "publication_id", "relationship_id",
+    "venue_organization_id", "work_id", "education_id", "employment_id", "publication_id",
+    "relationship_id",
     "source_id", "target_id", "recommender_person_id", "applicant_person_id",
+    "primary_cv_document_id", "duplicate_of_document_id",
 }
 
 
@@ -372,6 +413,14 @@ def _package_leaks(root: Path, protected_redactions: list[Any]) -> list[str]:
         root, protected_redactions).values() for finding in findings})
 
 
+def _counts(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
+    result: dict[str, int] = {}
+    for row in rows:
+        value = str(row.get(key) if row.get(key) is not None else "null")
+        result[value] = result.get(value, 0) + 1
+    return dict(sorted(result.items()))
+
+
 def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                     processed: list[dict[str, Any]], registry: EntityRegistry) -> Path:
     target = output_root / "researcher_candidate"
@@ -395,11 +444,23 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                 "schema_version": SCHEMA_VERSION, "application_id": document.application_id,
                 "document_id": document.document_id, "document_type": document.document_type.value,
                 "letter_index": document.letter_index,
+                "classification_confidence": document.classification_confidence,
+                "classification_source": document.classification_source,
+                "classification_status": document.classification_status,
+                "classification_reason_code": document.classification_reason_code,
+                "duplicate_of_document_id": document.duplicate_of_document_id,
+                "cv_version_index": document.cv_version_index,
+                "is_primary_cv": document.is_primary_cv,
                 "page_count": row.get("page_count", 0),
                 "ocr_page_count": row.get("ocr_page_count", 0),
                 "processing_status": row.get("processing_status", "completed"),
+                "canonical_status": ("completed" if row.get("page_count", 0) else
+                                     "not_available"),
+                "semantic_status": row.get("extraction_status", "not_started"),
+                "privacy_status": privacy.release_status,
                 "release_status": privacy.release_status,
                 "failure_code": row.get("failure_code"),
+                "exclusion_reason": (row.get("failure_code") if not released else None),
             })
             quality.append({
                 "application_id": document.application_id, "document_id": document.document_id,
@@ -415,8 +476,9 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
             if not released:
                 continue
             if document.document_type == DocumentType.CV:
-                profile, normalized = public_cv(row["extraction"], registry,
-                                                row["resolved"]["applicant_id"])
+                profile, normalized = public_cv(
+                    row["extraction"], registry, row["resolved"]["applicant_id"],
+                    document.cv_version_index, document.is_primary_cv)
                 profiles.append(profile)
                 for key in tables:
                     tables[key].extend(normalized[key])
@@ -429,37 +491,92 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                         document.application_id, document.document_id),
                     "applicant_person_id": row["resolved"]["applicant_id"],
                     "status": "released", "text": row["deidentified_text"],
+                    "extraction_status": row["extraction"].extraction_status.value,
+                    "extraction_null_reason": (
+                        "model_failed" if row["extraction"].extraction_status.value ==
+                        "model_failed" else None),
                     "extraction_model_confidence": row["extraction"].model_confidence,
+                    "extraction_confidence_source": (
+                        "model" if row["extraction"].model_confidence is not None else "none"),
                     "privacy_model_confidence": privacy.model_qa_confidence,
+                    "privacy_confidence_source": (
+                        "model" if privacy.model_qa_confidence is not None else "deterministic"),
                 })
-        public_apps = [{"application_id": row["application_id"], "status": row["status"],
-                        "inventory_flags": row["inventory_flags"],
-                        "document_count": len(row["document_ids"])} for row in applications]
+        public_apps = [{
+            "application_id": row["application_id"], "status": row["status"],
+            "inventory_flags": row["inventory_flags"],
+            "document_count": len(row["document_ids"]),
+            "discovered_cv_count": row.get("discovered_cv_count", 0),
+            "distinct_cv_count": row.get("distinct_cv_count", 0),
+            "recommendation_letter_count": row.get("recommendation_letter_count", 0),
+            "other_document_count": row.get("other_document_count", 0),
+            "primary_cv_document_id": row.get("primary_cv_document_id"),
+            "inventory_status": row.get("status"),
+        } for row in applications]
         write_csv(root / "applications.csv",
-                  ["application_id", "status", "inventory_flags", "document_count"], public_apps)
+                  ["application_id", "status", "inventory_flags", "document_count",
+                   "discovered_cv_count", "distinct_cv_count", "recommendation_letter_count",
+                   "other_document_count", "primary_cv_document_id", "inventory_status"],
+                  public_apps)
         write_jsonl(root / "documents.jsonl", documents)
         write_jsonl(root / "cv_profiles.jsonl", profiles)
         write_jsonl(root / "recommendation_letters.jsonl", letters)
+        def field_names(prefix: str) -> list[str]:
+            return [f"{prefix}_{suffix}" for suffix in (
+                "value", "status", "model_confidence", "confidence_source", "null_reason",
+                "validation_flags")]
         specifications = {
             "education": ["education_id", "application_id", "document_id", "person_id",
-                          "organization_id", "degree_type", "academic_field", "start_period",
-                          "end_period", "graduation_period", "item_model_confidence"],
+                          "organization_id", "organization_id_status",
+                          "organization_id_null_reason", "cv_version_index", "is_primary_cv",
+                          *field_names("degree_type"), *field_names("academic_field"),
+                          *field_names("start_period"), *field_names("end_period"),
+                          *field_names("graduation_period"), "item_model_confidence"],
             "employment": ["employment_id", "application_id", "document_id", "person_id",
-                           "organization_id", "job_category", "position_type", "start_period",
-                           "end_period", "item_model_confidence"],
+                           "organization_id", "organization_id_status",
+                           "organization_id_null_reason", "cv_version_index", "is_primary_cv",
+                           *field_names("job_category"), *field_names("position_type"),
+                           *field_names("start_period"), *field_names("end_period"),
+                           "item_model_confidence"],
             "publications": ["publication_id", "application_id", "document_id", "work_id",
-                             "venue_organization_id", "publication_type", "publication_year",
-                             "item_model_confidence"],
+                             "work_id_status", "work_id_null_reason", "venue_organization_id",
+                             "venue_organization_id_status", "venue_organization_id_null_reason",
+                             "cv_version_index", "is_primary_cv",
+                             *field_names("publication_type"),
+                             *field_names("publication_year"), "item_model_confidence"],
             "publication_authors": ["publication_id", "work_id", "person_id", "author_position",
                                     "is_applicant", "model_confidence"],
         }
         for name, fields in specifications.items():
             write_csv(root / f"{name}.csv", fields, tables[name])
-        entities = registry.public_entities()
-        write_csv(root / "entities.csv",
-                  ["entity_id", "entity_type", "document_count", "application_count"], entities)
-        exported_entity_ids = {str(row["entity_id"]) for row in entities}
         relationship_candidates = registry.public_relationships(released_ids)
+        referenced_ids = {
+            str(value) for table in tables.values() for row in table
+            for key, value in row.items()
+            if key in {"person_id", "organization_id", "venue_organization_id", "work_id"}
+            and value
+        }
+        referenced_ids.update(str(row["person_id"]) for row in profiles if row.get("person_id"))
+        referenced_ids.update(str(row["recommender_person_id"]) for row in letters
+                              if row.get("recommender_person_id"))
+        referenced_ids.update(str(row["applicant_person_id"]) for row in letters
+                              if row.get("applicant_person_id"))
+        referenced_ids.update(str(row[key]) for row in relationship_candidates
+                              for key in ("source_id", "target_id"))
+        entities = [row for row in registry.public_entities()
+                    if str(row["entity_id"]) in referenced_ids]
+        write_csv(root / "entities.csv",
+                  ["entity_id", "entity_type", "document_count", "application_count",
+                   "identity_linkage_confidence", "resolution_method"], entities)
+        entity_fields = ["entity_id", "entity_type", "document_count", "application_count",
+                         "identity_linkage_confidence", "resolution_method"]
+        write_csv(root / "people.csv", entity_fields,
+                  [row for row in entities if row["entity_type"] == "person"])
+        write_csv(root / "organizations.csv", entity_fields,
+                  [row for row in entities if row["entity_type"] == "org"])
+        write_csv(root / "works.csv", entity_fields,
+                  [row for row in entities if row["entity_type"] == "work"])
+        exported_entity_ids = {str(row["entity_id"]) for row in entities}
         relationships = [
             row for row in relationship_candidates
             if str(row["source_id"]) in exported_entity_ids
@@ -479,8 +596,22 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                           "organization_id", "person_id"],
             "canonical_files": ["documents.jsonl", "cv_profiles.jsonl",
                                 "recommendation_letters.jsonl"],
-            "notes": ["All IDs are opaque.", "Confidence values are model supplied.",
-                      "Withheld documents contain no research content."],
+            "field_contract": {
+                "status": ["found", "not_found", "not_applicable", "uncertain",
+                           "model_failed"],
+                "null_reason": ["source_absent", "not_applicable", "unreadable_source",
+                                "model_failed", "ungrounded_value_rejected",
+                                "invalid_controlled_value", "identity_unresolved"],
+                "confidence_source": ["model", "deterministic", "derived", "none"],
+            },
+            "notes": [
+                "All IDs are opaque controlled join keys.",
+                "Model confidence is preserved exactly; deterministic and derived values identify their source.",
+                "Every null semantic value has a status and null reason.",
+                "All distinct CV versions are retained; is_primary_cv selects one quality-ranked version per application.",
+                "Duplicate and other documents remain in coverage metadata without semantic content.",
+                "Withheld documents contain no research content.",
+            ],
         }
         atomic_json(root / "data_dictionary.json", dictionary, 0o644)
         summary = {
@@ -490,9 +621,26 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
             "review_required_document_count": sum(
                 row["privacy"].release_status == "review_required" for row in processed),
             "withheld_document_count": sum(
-                row["privacy"].release_status == "withheld" for row in processed),
+                row["privacy"].release_status == "withheld"
+                and row.get("processing_status") != "excluded" for row in processed),
+            "excluded_document_count": sum(
+                row.get("processing_status") == "excluded" for row in processed),
             "relationship_count": len(relationships),
             "excluded_dangling_relationship_count": excluded_relationship_count,
+            "classification_counts": _counts(documents, "document_type"),
+            "release_status_counts": _counts(documents, "release_status"),
+            "processing_status_counts": _counts(documents, "processing_status"),
+            "cv_section_status_counts": {
+                name: _counts([profile[name] for profile in profiles], "status")
+                for name in ("education", "employment", "publications")
+            },
+            "null_reason_counts": _counts([
+                {"reason": value}
+                for table in tables.values() for row in table
+                for key, value in row.items() if key.endswith("_null_reason") and value
+            ], "reason"),
+            "identity_resolution_method_counts": _counts(entities, "resolution_method"),
+            "protected_identity_advisory_count": registry.identity_advisory_count(),
         }
         atomic_json(root / "quality_summary.json", summary, 0o644)
         atomic_write(root / "README.md", RESEARCHER_README, 0o644)
@@ -520,18 +668,22 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
     return target
 
 
-RESEARCHER_README = """# Academic application research dataset — Pipeline V2
+RESEARCHER_README = """# Academic application research dataset — Pipeline V2.1
 
 This candidate package contains de-identified structured CV data and source-preserving
 recommendation-letter text. Direct identifiers, organization names, work titles, source paths,
 filenames, evidence geometry, and protected mappings are excluded. Stable opaque IDs are join
 keys and remain controlled linkable data.
 
-Start with `quality_summary.json`, `documents.jsonl`, and `data_dictionary.json`. Use
+Start with `quality_summary.json`, `documents.jsonl`, and `data_dictionary.json`. `applications.csv`
+reports arbitrary discovered CV/letter counts and the selected primary CV. Use
 `cv_profiles.jsonl` for complete nested CV records, normalized education/employment/publication
 CSV tables for analysis, and `recommendation_letters.jsonl` for de-identified narrative text.
-`entities.csv` and `relationships.csv` support graph analysis. Failed or withheld documents appear
-only in coverage and quality metadata.
+All distinct CV versions are retained; filter `is_primary_cv=true` for one CV per application.
+Every semantic CSV value has adjacent status, confidence, confidence-source, and null-reason
+columns, so a missing source value is distinguishable from a model or validation failure.
+`people.csv`, `organizations.csv`, `works.csv`, and `relationships.csv` support graph analysis.
+Failed, duplicate, other, and withheld documents appear only in coverage and quality metadata.
 """
 
 

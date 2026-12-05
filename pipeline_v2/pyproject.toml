@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "academic-document-pipeline-v2"
-version = "2.0.0"
+version = "2.1.0"
 description = "Offline semantic-preserving de-identification for academic application PDFs"
 requires-python = ">=3.11"
 dependencies = [

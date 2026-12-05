@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -32,7 +33,7 @@ from academic_pipeline_v2.ner import NERSpan
 from academic_pipeline_v2.privacy import RawCandidateReview, _scan, validate_privacy
 from academic_pipeline_v2.pipeline import (
     _bounded_results, _load_canonicals, apply_ner_review_stage, export_candidate_stage,
-    extract_stage, finalize_review_stage, inventory_stage, process_stage, release_stage,
+    extract_stage, finalize_review_stage, inventory_stage, load_inventory, process_stage, release_stage,
 )
 from academic_pipeline_v2.checkpoints import CheckpointStore
 from academic_pipeline_v2.registry import EntityRegistry
@@ -103,6 +104,33 @@ def test_inventory_and_canonical_offsets(tmp_path: Path) -> None:
     assert canonical.pages[0].blocks
     for block in canonical.pages[0].blocks:
         assert canonical.text[block.document_start:block.document_end] == block.text
+
+
+def test_content_classification_supports_arbitrary_counts_versions_and_duplicates(
+        tmp_path: Path) -> None:
+    config = config_for(tmp_path)
+    application = config.input_roots[0] / "irregular_application"
+    application.mkdir()
+    make_pdf(application / "Applicant_CV.pdf", "CURRICULUM VITAE\nEDUCATION\nPUBLICATIONS")
+    make_pdf(application / "resume_latest.pdf", "EDUCATION\nEMPLOYMENT\nPUBLICATIONS")
+    make_pdf(application / "support.pdf", "I strongly recommend Applicant Alice. Sincerely.")
+    make_pdf(application / "reference.pdf", "Letter of reference. I recommend Applicant Alice.")
+    shutil.copy2(application / "support.pdf", application / "copy.pdf")
+    make_pdf(application / "transcript.pdf", "Course grades and academic record")
+
+    inventory_stage(config)
+    process_stage(config)
+    applications, documents = load_inventory(config)
+    current = next(row for row in applications
+                   if row.source_application_path == "irregular_application")
+    rows = [row for row in documents if row.application_id == current.application_id]
+    assert current.distinct_cv_count == 2
+    assert current.recommendation_letter_count == 2
+    assert current.other_document_count == 1
+    assert current.primary_cv_document_id
+    assert sum(row.is_primary_cv for row in rows) == 1
+    assert sum(bool(row.duplicate_of_document_id) for row in rows) == 1
+    assert all(row.classification_status != "unclassified" for row in rows)
 
 
 def test_canonical_corpus_is_loaded_lazily(tmp_path: Path) -> None:
@@ -430,8 +458,34 @@ def test_failed_page_ocr_recovery_preserves_native_and_blank_pages(tmp_path: Pat
             raise RuntimeError("protected text must not enter the log")
 
     failed = extract_canonical(record, config, FailedOCR())
-    assert failed.extraction_status == ValueStatus.MODEL_FAILED
+    assert failed.extraction_status == ValueStatus.FOUND
     assert "canonical_page_unrecoverable" in failed.pages[1].quality_flags
+    assert "partial_source" in failed.extraction_flags
+
+
+def test_successful_page_checkpoint_prevents_repeated_ocr(tmp_path: Path) -> None:
+    pdf = tmp_path / "scan.pdf"
+    document = pymupdf.open()
+    page = document.new_page()
+    page.draw_rect(pymupdf.Rect(20, 20, 400, 700), color=(0, 0, 0))
+    document.save(pdf); document.close()
+    record = DocumentRecord(application_id="application_x", document_id="document_scan",
+                            document_type=DocumentType.CV, source_path=str(pdf),
+                            source_relative_path="app/scan.pdf", source_sha256=sha256_file(pdf))
+    config = config_for(tmp_path / "configuration").ocr.model_copy(update={"enabled": True})
+
+    class CountingOCR(FakeOCR):
+        calls = 0
+
+        def extract(self, page: object, dpi: int):
+            self.calls += 1
+            return super().extract(page, dpi)
+
+    ocr = CountingOCR()
+    cache = tmp_path / "page_cache"
+    extract_canonical(record, config, ocr, cache, "fingerprint")
+    extract_canonical(record, config, ocr, cache, "fingerprint")
+    assert ocr.calls == 1
 
 
 def test_truncated_cv_uses_bounded_section_contracts() -> None:
@@ -659,6 +713,27 @@ def test_compatible_legacy_canonical_is_promoted_without_model_rerun(tmp_path: P
                               (config.output_root / "protected/checkpoints").rglob("semantic.json")}
 
 
+def test_new_run_reuses_only_checksum_verified_complete_canonical(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = config_for(tmp_path / "first")
+    inventory_stage(first)
+    original = extract_stage(first)
+    second = first.model_copy(update={
+        "output_root": tmp_path / "second" / "run",
+        "state_root": tmp_path / "second" / "state",
+        "reuse_canonical_from": first.output_root,
+    })
+    inventory_stage(second)
+
+    def unexpected_extraction(*args, **kwargs):
+        raise AssertionError("verified canonical text should be promoted without PDF extraction")
+
+    monkeypatch.setattr("academic_pipeline_v2.pipeline.extract_canonical", unexpected_extraction)
+    promoted = extract_stage(second)
+    assert {row.document_id for row in promoted} == {row.document_id for row in original}
+    assert all(row.extraction_status == ValueStatus.FOUND for row in promoted)
+
+
 def test_v1_registry_import_is_explicit_and_idempotent(tmp_path: Path) -> None:
     registry = EntityRegistry(tmp_path / "registry.sqlite")
     payload = {"persons": {"person_existing": {"status": "active",
@@ -771,6 +846,29 @@ def test_same_verified_recommender_email_merges_across_applications(tmp_path: Pa
     registry.close()
     assert len({row["source_id"] for row in rows}) == 1
     assert len({row["application_id"] for row in rows}) == 2
+
+
+def test_exact_recommender_name_merges_but_conflicting_email_does_not(tmp_path: Path) -> None:
+    config = config_for(tmp_path)
+    second = make_application(config.input_roots[0], "application_002")
+    for application, email in ((config.input_roots[0] / "application_001", "rita.one@example.edu"),
+                               (second, "rita.two@example.edu")):
+        for path in application.glob("recommendation_*.pdf"):
+            path.unlink()
+            make_pdf(path, "Recommender Rita recommends Applicant Alice.\n" + email)
+    inventory_stage(config)
+    process_stage(config)
+    registry = EntityRegistry(config.state_root / "registry.sqlite")
+    rows = registry.connection.execute(
+        "SELECT DISTINCT source_id,application_id FROM relationships "
+        "WHERE relationship_type='wrote_recommendation_for'"
+    ).fetchall()
+    advisories = registry.connection.execute(
+        "SELECT COUNT(*) count FROM identity_advisories WHERE reason_code='strong_identifier_conflict'"
+    ).fetchone()["count"]
+    registry.close()
+    assert len({row["source_id"] for row in rows}) == 2
+    assert advisories >= 1
 
 
 def test_alias_scan_reports_every_repeated_occurrence() -> None:
@@ -921,15 +1019,17 @@ def test_ner_candidate_can_be_preserved_without_redaction() -> None:
     assert metrics["ner_preserved_count"] == 1
 
 
-def test_ambiguous_ner_candidate_requires_review() -> None:
+def test_ambiguous_ner_candidate_is_conservatively_replaced() -> None:
     text = "[[PAGE:1]]\nRiverside may be a location or part of an address."
     repaired, result, redactions, _ = validate_privacy(
         privacy_document(text), text, [], CandidateBackend({"Riverside": "review"}), 256, 1,
         None, PatternNER({"Riverside": "location"}), 40)
-    assert result.release_status == "review_required"
-    assert result.reason_codes == ["ambiguous_ner_candidate_review"]
-    assert repaired == text
-    assert redactions == []
+    assert result.release_status == "validated_candidate"
+    assert "ambiguous_ner_candidate_review" not in result.reason_codes
+    assert "Riverside" not in repaired
+    assert redactions
+    assert any(row.get("candidate_source") == "ambiguity_conservative"
+               for row in redactions)
 
 
 def test_ner_residual_is_withheld_when_repair_disabled() -> None:

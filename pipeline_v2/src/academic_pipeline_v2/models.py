@@ -15,6 +15,8 @@ class StrictModel(BaseModel):
 class DocumentType(str, Enum):
     CV = "cv"
     LETTER = "recommendation_letter"
+    OTHER = "other"
+    UNCLASSIFIED = "unclassified"
 
 
 class ValueStatus(str, Enum):
@@ -35,6 +37,13 @@ class DocumentRecord(StrictModel):
     source_relative_path: str
     source_sha256: str
     inventory_flags: list[str] = Field(default_factory=list)
+    classification_confidence: float | None = Field(default=None, ge=0, le=1)
+    classification_source: Literal["filename", "deterministic", "model", "duplicate", "none"] = "none"
+    classification_status: Literal["classified", "excluded", "unclassified"] = "unclassified"
+    classification_reason_code: str | None = None
+    duplicate_of_document_id: str | None = None
+    cv_version_index: int | None = None
+    is_primary_cv: bool = False
 
 
 class ApplicationRecord(StrictModel):
@@ -45,6 +54,11 @@ class ApplicationRecord(StrictModel):
     status: Literal["inventoried", "inventory_flagged"]
     inventory_flags: list[str] = Field(default_factory=list)
     document_ids: list[str] = Field(default_factory=list)
+    discovered_cv_count: int = 0
+    distinct_cv_count: int = 0
+    recommendation_letter_count: int = 0
+    other_document_count: int = 0
+    primary_cv_document_id: str | None = None
 
 
 class TextBlock(StrictModel):
@@ -71,7 +85,7 @@ class CanonicalPage(StrictModel):
     text: str
     document_start: int = Field(ge=0)
     document_end: int = Field(ge=0)
-    extraction_method: Literal["native", "ocr", "failed"]
+    extraction_method: Literal["native", "ocr", "blank_page", "page_unrecoverable", "failed"]
     extraction_status: ValueStatus
     quality_flags: list[str] = Field(default_factory=list)
     blocks: list[TextBlock] = Field(default_factory=list)
@@ -112,6 +126,11 @@ class ExtractedField(StrictModel):
     model_confidence: float | None = Field(default=None, ge=0, le=1)
     evidence: list[EvidenceSpan] = Field(default_factory=list)
     validation_flags: list[str] = Field(default_factory=list)
+    confidence_source: Literal["model", "deterministic", "derived", "none"] = "model"
+    null_reason: Literal[
+        "source_absent", "not_applicable", "unreadable_source", "model_failed",
+        "ungrounded_value_rejected", "invalid_controlled_value", "identity_unresolved"
+    ] | None = None
 
     @model_validator(mode="after")
     def status_consistency(self) -> "ExtractedField":
@@ -119,7 +138,31 @@ class ExtractedField(StrictModel):
             raise ValueError("model_failed confidence must be null")
         if self.status == ValueStatus.FOUND and self.value is None:
             raise ValueError("found field requires a value")
+        if self.value is None and self.null_reason is None:
+            defaults = {
+                ValueStatus.NOT_FOUND: "source_absent",
+                ValueStatus.NOT_APPLICABLE: "not_applicable",
+                ValueStatus.UNCERTAIN: "ungrounded_value_rejected",
+                ValueStatus.MODEL_FAILED: "model_failed",
+            }
+            self.null_reason = defaults.get(self.status, "model_failed")
+        if self.value is not None and self.null_reason is not None:
+            raise ValueError("non-null field cannot have null_reason")
+        if self.confidence_source == "model" and self.status != ValueStatus.MODEL_FAILED \
+                and self.model_confidence is None:
+            raise ValueError("model-assessed field requires confidence")
         return self
+
+
+class DocumentClassification(StrictModel):
+    schema_version: str = SCHEMA_VERSION
+    application_id: str
+    document_id: str
+    document_type: DocumentType
+    confidence: float = Field(ge=0, le=1)
+    source: Literal["filename", "deterministic", "model", "duplicate"]
+    reason_code: str
+    duplicate_of_document_id: str | None = None
 
 
 class EntityMention(StrictModel):

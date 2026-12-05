@@ -2,8 +2,13 @@ input_roots:
   - /protected/recruitment_JPF01795
 output_root: /protected/v2/runs/run_001
 state_root: /protected/v2/state
+reuse_canonical_from: null
 namespace: ucr-academic-recruitment
 cpu_workers: 4
+
+classification:
+  minimum_confidence: 0.90
+  use_model_for_ambiguous: true
 
 ocr:
   enabled: true
@@ -31,6 +36,10 @@ model:
   timeout_seconds: 600
   max_retries: 1
   store_raw_responses: false
+  document_stage_timeout_seconds: 900
+  publication_batch_entries: 20
+  publication_batch_characters: 12000
+  letter_chunk_characters: 16000
 
 ner:
   enabled: false
@@ -46,4 +55,4 @@ privacy:
   maximum_repairs: 2
   review_fraction: 0.10
   review_minimum: 20
-  require_human_review: true
+  require_human_review: false

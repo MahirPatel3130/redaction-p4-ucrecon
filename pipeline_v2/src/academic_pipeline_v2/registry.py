@@ -7,6 +7,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 from .models import (
     CVExtraction, CanonicalDocument, EntityMention, LetterExtraction, ResolvedRelationship,
@@ -78,7 +79,42 @@ CREATE TABLE IF NOT EXISTS imports (
     imported_at TEXT NOT NULL,
     summary_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS merge_history (
+    merge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    retired_id TEXT NOT NULL,
+    survivor_id TEXT NOT NULL,
+    method TEXT NOT NULL,
+    confidence REAL,
+    merged_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS identity_advisories (
+    advisory_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    left_entity_id TEXT NOT NULL,
+    right_entity_id TEXT NOT NULL,
+    evidence_type TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(left_entity_id,right_entity_id,evidence_type,document_id,reason_code)
+);
 """
+
+
+def _alias_key(alias_type: str, raw_value: str) -> str:
+    if alias_type == "phone_number":
+        return "".join(character for character in raw_value if character.isdigit())
+    return normalized_key(raw_value)
+
+
+def _eligible_contact(alias_type: str, raw_value: str) -> bool:
+    if alias_type in {"email", "unique_identifier"}:
+        return True
+    if alias_type == "phone_number":
+        return len(_alias_key(alias_type, raw_value)) >= 10
+    if alias_type == "website":
+        parsed = urlparse(raw_value if "://" in raw_value else f"https://{raw_value}")
+        return bool(parsed.netloc and parsed.path not in {"", "/"})
+    return False
 
 
 class EntityRegistry:
@@ -137,7 +173,7 @@ class EntityRegistry:
 
     def exact_entity(self, entity_type: str, alias_type: str, raw_value: str,
                      document_id: str, verified: bool = True) -> str:
-        key = normalized_key(raw_value)
+        key = _alias_key(alias_type, raw_value)
         row = self.connection.execute(
             "SELECT entity_id FROM aliases WHERE alias_type=? AND normalized_value=? "
             "AND verified=1 ORDER BY alias_id LIMIT 1", (alias_type, key)
@@ -151,10 +187,66 @@ class EntityRegistry:
         self.connection.execute(
             "INSERT OR IGNORE INTO aliases(entity_id,alias_type,normalized_value,raw_value,verified,document_id) "
             "VALUES(?,?,?,?,?,?)",
-            (entity_id, alias_type, normalized_key(raw_value), raw_value, int(verified), document_id),
+            (entity_id, alias_type, _alias_key(alias_type, raw_value), raw_value,
+             int(verified), document_id),
         )
 
-    def _merge_entity(self, retired_id: str, survivor_id: str) -> None:
+    def _strong_values(self, entity_id: str) -> dict[str, set[str]]:
+        rows = self.connection.execute(
+            "SELECT alias_type,normalized_value FROM aliases WHERE entity_id=? AND verified=1 "
+            "AND alias_type IN ('email','unique_identifier')", (entity_id,)
+        ).fetchall()
+        result: dict[str, set[str]] = {}
+        for row in rows:
+            result.setdefault(str(row["alias_type"]), set()).add(str(row["normalized_value"]))
+        return result
+
+    def _strong_conflict(self, left: str, right: str) -> bool:
+        left_values = self._strong_values(left)
+        right_values = self._strong_values(right)
+        for kind in set(left_values) & set(right_values):
+            if left_values[kind] and right_values[kind] \
+                    and left_values[kind].isdisjoint(right_values[kind]):
+                return True
+        return False
+
+    def _exact_name_match(self, entity_id: str, name: str, role: str,
+                          document_id: str) -> str | None:
+        if role != "recommender" or len(normalized_key(name).split()) < 2:
+            return None
+        rows = self.connection.execute(
+            "SELECT DISTINCT a.entity_id FROM aliases a JOIN entities e ON e.entity_id=a.entity_id "
+            "JOIN local_parties l ON l.entity_id=a.entity_id "
+            "WHERE a.alias_type='name' AND a.normalized_value=? AND a.entity_id<>? "
+            "AND e.entity_type='person' AND e.status='active' AND l.role='recommender' "
+            "ORDER BY a.entity_id",
+            (_alias_key("name", name), entity_id),
+        ).fetchall()
+        candidates: list[str] = []
+        for row in rows:
+            candidate = str(row["entity_id"])
+            if self._strong_conflict(entity_id, candidate):
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO identity_advisories(left_entity_id,right_entity_id,"
+                    "evidence_type,document_id,reason_code,created_at) VALUES(?,?,?,?,?,?)",
+                    (entity_id, candidate, "name", document_id,
+                     "strong_identifier_conflict", utc_now()))
+            else:
+                candidates.append(candidate)
+        return candidates[0] if len(candidates) == 1 else None
+
+    def _roles_compatible(self, left: str, right: str) -> bool:
+        def roles(entity_id: str) -> set[str]:
+            rows = self.connection.execute(
+                "SELECT DISTINCT role FROM local_parties WHERE entity_id=?", (entity_id,)
+            ).fetchall()
+            return {str(row["role"]) for row in rows}
+        left_roles, right_roles = roles(left), roles(right)
+        return bool(left_roles & right_roles) or not left_roles or not right_roles or \
+            "unknown" in left_roles | right_roles
+
+    def _merge_entity(self, retired_id: str, survivor_id: str,
+                      method: str = "strong_identifier", confidence: float | None = 1.0) -> None:
         if retired_id == survivor_id:
             return
         aliases = self.connection.execute(
@@ -176,6 +268,9 @@ class EntityRegistry:
         self.connection.execute("UPDATE relationships SET target_id=? WHERE target_id=?",
                                 (survivor_id, retired_id))
         self.connection.execute("UPDATE entities SET status='retired' WHERE entity_id=?", (retired_id,))
+        self.connection.execute(
+            "INSERT INTO merge_history(retired_id,survivor_id,method,confidence,merged_at) "
+            "VALUES(?,?,?,?,?)", (retired_id, survivor_id, method, confidence, utc_now()))
 
     def resolve_document(self, document: CanonicalDocument,
                          extraction: CVExtraction | LetterExtraction) -> dict[str, Any]:
@@ -220,16 +315,24 @@ class EntityRegistry:
                     )
                     if nearest and abs(nearest[0].evidence.start - mention.evidence.start) <= 500:
                         entity_id = nearest[1]
-                        strong = mention.identifier_type in {"email", "unique_identifier"}
+                        strong = _eligible_contact(mention.identifier_type, mention.text)
                         existing = self.connection.execute(
                             "SELECT entity_id FROM aliases WHERE alias_type=? AND normalized_value=? "
                             "AND verified=1 ORDER BY alias_id LIMIT 1",
-                            (mention.identifier_type, normalized_key(mention.text)),
+                            (mention.identifier_type,
+                             _alias_key(mention.identifier_type, mention.text)),
                         ).fetchone()
-                        if existing and strong:
+                        conflict = bool(existing and self._strong_conflict(
+                            entity_id, str(existing["entity_id"])))
+                        compatible = bool(existing and self._roles_compatible(
+                            entity_id, str(existing["entity_id"])))
+                        if existing and strong and not conflict and compatible:
                             survivor = str(existing["entity_id"])
                             retired = entity_id
-                            self._merge_entity(retired, survivor)
+                            confidence = {"phone_number": 0.90, "website": 0.88}.get(
+                                mention.identifier_type, 1.0)
+                            self._merge_entity(retired, survivor,
+                                               f"exact_{mention.identifier_type}", confidence)
                             entity_id = survivor
                             for previous, previous_id in person_mentions:
                                 if previous_id != survivor and previous_id == nearest[1]:
@@ -239,6 +342,14 @@ class EntityRegistry:
                                                for previous, previous_id in person_mentions]
                         self.add_alias(entity_id, mention.identifier_type, mention.text,
                                        document.document_id, strong)
+                        if existing and (conflict or not compatible):
+                            self.connection.execute(
+                                "INSERT OR IGNORE INTO identity_advisories(left_entity_id,right_entity_id,"
+                                "evidence_type,document_id,reason_code,created_at) VALUES(?,?,?,?,?,?)",
+                                (entity_id, str(existing["entity_id"]), mention.identifier_type,
+                                 document.document_id,
+                                 "strong_identifier_conflict" if conflict else "role_conflict",
+                                 utc_now()))
                     else:
                         entity_id = self.local_entity(
                             mention.local_entity_id or mention.mention_id, "identifier", "unknown",
@@ -255,8 +366,23 @@ class EntityRegistry:
                     "INSERT OR REPLACE INTO mentions VALUES(?,?,?,?,?,?,?,?,?)",
                     (mention.mention_id, entity_id, document.application_id, document.document_id,
                      mention.identifier_type, mention.person_role, mention.evidence.page,
-                     mention.evidence.start, mention.evidence.end),
+                    mention.evidence.start, mention.evidence.end),
                 )
+            # Exact full recommender names are deliberately a lower-confidence
+            # fallback. They merge only when one conflict-free prior candidate exists.
+            for mention, current_id in list(person_mentions):
+                survivor = self._exact_name_match(current_id, mention.text,
+                                                  mention.person_role,
+                                                  document.document_id)
+                if survivor is None:
+                    continue
+                self._merge_entity(current_id, survivor, "exact_full_recommender_name", 0.80)
+                for person_mention, mapped_id in person_mentions:
+                    if mapped_id == current_id:
+                        person_mention.resolved_entity_id = survivor
+                        mention_map[person_mention.mention_id] = survivor
+                person_mentions = [(row, survivor if value == current_id else value)
+                                   for row, value in person_mentions]
             relationships = self._relationships(document, extraction, mention_map, applicant_id)
             return {"applicant_id": applicant_id, "mention_map": mention_map,
                     "relationships": relationships}
@@ -266,10 +392,16 @@ class EntityRegistry:
                        mention_map: dict[str, str], applicant_id: str) -> list[ResolvedRelationship]:
         rows: list[ResolvedRelationship] = []
         if isinstance(extraction, LetterExtraction):
-            recommender_id = self.local_entity(
-                f"{document.document_id}:recommender", "person", "recommender",
-                document.application_id, document.document_id,
-            )
+            recommender_id = next((mention_map.get(mention.mention_id)
+                                   for mention in extraction.mentions
+                                   if mention.identifier_type == "person_name"
+                                   and mention.person_role == "recommender"
+                                   and mention_map.get(mention.mention_id)), None)
+            if recommender_id is None:
+                recommender_id = self.local_entity(
+                    f"{document.document_id}:recommender", "person", "recommender",
+                    document.application_id, document.document_id,
+                )
             rows.append(self._relationship("wrote_recommendation_for", recommender_id,
                                            applicant_id, document, None, "validated"))
             for proposed in extraction.relationships:
@@ -352,7 +484,34 @@ class EntityRegistry:
             "LEFT JOIN mentions m ON e.entity_id=m.entity_id WHERE e.status='active' "
             "GROUP BY e.entity_id,e.entity_type ORDER BY e.entity_id"
         ).fetchall()
-        return [dict(row) for row in rows]
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            aliases = self.connection.execute(
+                "SELECT alias_type,verified FROM aliases WHERE entity_id=?",
+                (item["entity_id"],),
+            ).fetchall()
+            verified = {str(alias["alias_type"]) for alias in aliases if alias["verified"]}
+            if "email" in verified or "unique_identifier" in verified:
+                item.update(identity_linkage_confidence=1.0,
+                            resolution_method="exact_verified_identifier")
+            elif "phone_number" in verified:
+                item.update(identity_linkage_confidence=0.90,
+                            resolution_method="exact_phone")
+            elif "website" in verified:
+                item.update(identity_linkage_confidence=0.88,
+                            resolution_method="exact_personal_url")
+            else:
+                merge = self.connection.execute(
+                    "SELECT method,confidence FROM merge_history WHERE survivor_id=? "
+                    "ORDER BY merge_id DESC LIMIT 1", (item["entity_id"],)
+                ).fetchone()
+                item.update(
+                    identity_linkage_confidence=(merge["confidence"] if merge else None),
+                    resolution_method=(merge["method"] if merge else
+                                       "structural_or_document_local"))
+            result.append(item)
+        return result
 
     def find_alias(self, raw_value: str, alias_types: tuple[str, ...]) -> str | None:
         if not alias_types:
@@ -368,6 +527,12 @@ class EntityRegistry:
     def public_relationships(self, released_documents: set[str]) -> list[dict[str, Any]]:
         rows = self.connection.execute("SELECT * FROM relationships ORDER BY relationship_id").fetchall()
         return [dict(row) for row in rows if row["document_id"] in released_documents]
+
+    def identity_advisory_count(self) -> int:
+        row = self.connection.execute(
+            "SELECT COUNT(*) count FROM identity_advisories"
+        ).fetchone()
+        return int(row["count"])
 
     def import_v1(self, payload: dict[str, Any], source_checksum: str,
                   apply: bool) -> dict[str, Any]:

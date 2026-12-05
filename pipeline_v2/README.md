@@ -18,8 +18,26 @@ aliases. It does not rerun a context-sensitive NER model over placeholder-modifi
 re-identification is assessed separately at application
 level and never drives character-span deletion. The terminal states
 are `validated_candidate`, `review_required`, and `withheld`. Only `validated_candidate` documents
-enter the candidate researcher package; they still require the configured stratified human review
-before final export.
+enter the candidate researcher package. Ambiguous grounded privacy spans are conservatively replaced;
+the stratified sample is an optional audit and does not require per-document adjudication. Confirmed
+deterministic or protected-alias leakage still withholds content.
+
+## V2.1 final-revision behavior
+
+- Every PDF is inventoried regardless of filename or application document count.
+- Filename, canonical-text evidence, and (only when needed) constrained Qwen classification assign
+  `cv`, `recommendation_letter`, or `other`. Low-confidence documents become `other` rather than
+  being guessed.
+- Exact duplicate PDFs are represented but processed once. Every distinct CV is retained, assigned
+  a version index, and one successfully parsed CV is deterministically marked primary.
+- CV sections and publication batches have independent checkpoints. Publication batches contain at
+  most 20 nonblank source rows and approximately 12,000 characters by default. A bounded second pass
+  targets only measured coverage or grounding gaps.
+- Every semantic null has an explicit status and null reason. CSV research fields use separate value,
+  status, model-confidence, confidence-source, null-reason, and validation-flag columns.
+- A clean registry is recommended for the final run. Applicants resolve structurally within an
+  application; recommenders resolve across applications using verified identifiers, compatible exact
+  contacts, or an exact conflict-free full recommender name with recorded lower confidence.
 
 ## Output boundary
 
@@ -96,7 +114,10 @@ Copy `configs/default.yaml` to a protected location and set:
 
 - Every recruitment `input_root`.
 - A new immutable `output_root` for the run.
-- A persistent protected `state_root`.
+- A new protected `state_root` for a clean final identity registry.
+- Optional `reuse_canonical_from` pointing to a prior run. Only successful canonical artifacts whose
+  source and artifact SHA-256 checksums match are promoted; semantic/privacy artifacts are never
+  imported this way.
 - The local model name served by vLLM.
 - The loopback endpoint and privacy policy path.
 - `ner.enabled: true`, one of `spacy` or `gliner`, and the staged local `ner.model_path`.
@@ -131,14 +152,15 @@ false positives, or ambiguous cases.
 `process` also runs canonical extraction when it has not already completed. Canonical extraction,
 semantic extraction, and privacy validation are independently cached.
 
-Review only the stratified sample of automatically releasable documents listed in:
+Optionally audit the stratified sample of automatically releasable documents listed in:
 
 ```text
 RUN_ROOT/protected/review/sample.csv
 ```
 
-Enter `pass` for every genuinely inspected passing row. A failed sampled document must be repaired;
-do not mark it passed. Bind the review to the candidate and create the final package:
+When `privacy.require_human_review` is explicitly enabled, enter `pass` for every genuinely inspected
+passing row and bind that review to the candidate. With the V2.1 default (`false`), candidate
+validation and final export do not require this optional audit:
 
 ```bash
 academic-pipeline-v2 finalize-review \
@@ -212,6 +234,20 @@ For a complete mock smoke run, copy `configs/benchmark.yaml`, change `model.back
 run inventory, process, candidate export, and validation. The mock backend is never selected by a
 production configuration unless explicitly requested.
 
+Build a deterministic 40-application symlink-only production smoke corpus, including irregular
+counts and prior failures when available:
+
+```bash
+python scripts/create_stratified_smoke.py \
+  --input-root /home/mpate132/protected_ucr_full_20261110/ucr_production/recruitment_JPF01795 \
+  --input-root /home/mpate132/protected_ucr_full_20261110/ucr_production/recruitment_JPF01796 \
+  --input-root /home/mpate132/protected_ucr_full_20261110/ucr_production/recruitment_JPF01801 \
+  --input-root /home/mpate132/protected_ucr_full_20261110/ucr_production/recruitment_JPF02019 \
+  --previous-run /home/mpate132/research_runs_v2/economics_actual_full_001 \
+  --output-root /home/mpate132/v2_smoke_final_inputs \
+  --count 40
+```
+
 ## Benchmarking
 
 Run the same fixture/configuration with the Gemma v1 baseline, Qwen3-14B, and Qwen3-32B. For each
@@ -254,10 +290,11 @@ Normal v2 runs never read v1 state.
 
 ## Researcher package
 
-The clean v2 package includes canonical JSONL records for documents, CV profiles, and letters;
-normalized CSVs for education, employment, publications, authors, entities, relationships, and
-quality; plus documentation and checksums. Original values, paths, filenames, evidence spans,
-geometry, mappings, and model responses remain protected.
+The clean v2 package includes canonical JSONL records for all document coverage, every released CV
+version, and released letters; normalized CSVs for education, employment, publications, authors,
+people, organizations, works, relationships, and quality; plus documentation and checksums.
+`applications.csv` identifies the selected primary CV while retaining version counts. Original
+values, paths, filenames, evidence spans, geometry, mappings, and model responses remain protected.
 
 See [architecture](docs/architecture.md) and [benchmark design](docs/benchmark.md).
 

@@ -11,7 +11,7 @@ from .errors import ExtractionError
 from .models import (
     CanonicalDocument, CanonicalPage, DocumentRecord, TextBlock, ValueStatus,
 )
-from .util import sha256_bytes, stable_id
+from .util import atomic_json, read_json, sha256_bytes, stable_id
 
 
 LOG = logging.getLogger(__name__)
@@ -129,7 +129,9 @@ def _visually_blank(page: Any, native_text: str) -> bool:
 
 
 def extract_canonical(record: DocumentRecord, config: OCRConfig,
-                      ocr: OCRBackend | None = None) -> CanonicalDocument:
+                      ocr: OCRBackend | None = None,
+                      page_cache_dir: Path | None = None,
+                      page_cache_key: str = "") -> CanonicalDocument:
     import pymupdf
 
     pages: list[CanonicalPage] = []
@@ -143,84 +145,105 @@ def extract_canonical(record: DocumentRecord, config: OCRConfig,
     try:
         for page_index, page in enumerate(pdf):
             page_number = page_index + 1
-            native_text = page.get_text("text", sort=True)
-            flags = _native_quality(native_text, page, config)
-            blank_page = _visually_blank(page, native_text)
-            use_ocr = bool(flags) and config.enabled and not blank_page
-            method = "native"
-            block_rows: list[tuple[str, tuple[float, float, float, float] | None, float | None]]
-            if use_ocr:
-                if ocr is None:
-                    try:
-                        ocr = PaddleOCRBackend(config)
-                    except ExtractionError:
-                        ocr = None
-                if ocr is not None:
-                    try:
-                        block_rows = ocr.extract(page, config.dpi)
-                        method = "ocr"
-                        if not block_rows:
-                            flags.append("ocr_returned_no_text")
-                    except Exception:
+            page_cache = (page_cache_dir / f"page_{page_number:04d}.json"
+                          if page_cache_dir else None)
+            cached_page: CanonicalPage | None = None
+            if page_cache and page_cache.is_file():
+                try:
+                    cached_payload = read_json(page_cache)
+                    if cached_payload.get("fingerprint") == page_cache_key:
+                        candidate = CanonicalPage.model_validate(cached_payload["page"])
+                        if candidate.extraction_status != ValueStatus.MODEL_FAILED:
+                            cached_page = candidate
+                except Exception:
+                    cached_page = None
+            if cached_page is not None:
+                page_text = cached_page.text
+                flags = list(cached_page.quality_flags)
+                method = cached_page.extraction_method
+                status = cached_page.extraction_status
+                blocks = [block.model_copy() for block in cached_page.blocks]
+                blank_page = method == "blank_page"
+            else:
+                native_text = page.get_text("text", sort=True)
+                flags = _native_quality(native_text, page, config)
+                blank_page = _visually_blank(page, native_text)
+                use_ocr = bool(flags) and config.enabled and not blank_page
+                method = "native"
+                block_rows: list[tuple[str, tuple[float, float, float, float] | None, float | None]]
+                if use_ocr:
+                    if ocr is None:
+                        try:
+                            ocr = PaddleOCRBackend(config)
+                        except ExtractionError:
+                            ocr = None
+                    if ocr is not None:
+                        try:
+                            block_rows = ocr.extract(page, config.dpi)
+                            method = "ocr"
+                            if not block_rows:
+                                flags.append("ocr_returned_no_text")
+                        except Exception:
+                            block_rows = _native_blocks(page, page_number)
+                            flags.append("ocr_page_failed")
+                    else:
                         block_rows = _native_blocks(page, page_number)
-                        flags.append("ocr_page_failed")
+                        flags.append("ocr_unavailable")
                 else:
                     block_rows = _native_blocks(page, page_number)
-                    flags.append("ocr_unavailable")
-            else:
-                block_rows = _native_blocks(page, page_number)
-            page_parts: list[str] = []
-            blocks: list[TextBlock] = []
-            page_cursor = 0
-            for block_index, (text, bbox, confidence) in enumerate(block_rows):
-                text = unicodedata.normalize("NFKC", text).strip()
-                if not text:
-                    continue
-                separator = "\n" if page_parts else ""
-                page_parts.append(separator + text)
-                page_start = page_cursor + len(separator)
-                page_end = page_start + len(text)
-                document_start = document_cursor + page_start
-                blocks.append(TextBlock(
-                    block_id=stable_id("block", f"{record.document_id}:{page_number}:{block_index}:{text}"),
-                    page=page_number,
-                    page_start=page_start,
-                    page_end=page_end,
-                    document_start=document_start,
-                    document_end=document_start + len(text),
-                    text=text,
-                    bbox=bbox,
-                    extraction_method=method,
-                    extraction_confidence=confidence,
-                ))
-                page_cursor = page_end
-            page_text = "".join(page_parts)
+                page_parts: list[str] = []
+                blocks = []
+                page_cursor = 0
+                for block_index, (text, bbox, confidence) in enumerate(block_rows):
+                    text = unicodedata.normalize("NFKC", text).strip()
+                    if not text:
+                        continue
+                    separator = "\n" if page_parts else ""
+                    page_parts.append(separator + text)
+                    page_start = page_cursor + len(separator)
+                    page_end = page_start + len(text)
+                    blocks.append(TextBlock(
+                        block_id=stable_id("block", f"{record.document_id}:{page_number}:{block_index}:{text}"),
+                        page=page_number, page_start=page_start, page_end=page_end,
+                        document_start=page_start, document_end=page_end, text=text, bbox=bbox,
+                        extraction_method=method, extraction_confidence=confidence,
+                    ))
+                    page_cursor = page_end
+                page_text = "".join(page_parts)
+                if method == "ocr" and any(
+                        block.extraction_confidence is None
+                        or block.extraction_confidence < config.minimum_ocr_confidence
+                        for block in blocks):
+                    flags.append("ocr_below_confidence")
+                if blank_page:
+                    flags = [flag for flag in flags if flag != "insufficient_native_text"]
+                    flags.append("blank_page")
+                    status = ValueStatus.NOT_FOUND
+                else:
+                    unusable = (not page_text.strip() or "ocr_unavailable" in flags
+                                or "ocr_page_failed" in flags or "ocr_returned_no_text" in flags
+                                or "ocr_below_confidence" in flags)
+                    status = ValueStatus.MODEL_FAILED if unusable else ValueStatus.FOUND
+                if status == ValueStatus.MODEL_FAILED:
+                    flags.extend(("page_text_unavailable", "canonical_page_unrecoverable"))
+                if page_cache:
+                    local = CanonicalPage(
+                        page=page_number, text=page_text, document_start=0,
+                        document_end=len(page_text),
+                        extraction_method=("blank_page" if blank_page else
+                                           (method if page_text.strip() else "page_unrecoverable")),
+                        extraction_status=status, quality_flags=sorted(set(flags)), blocks=blocks)
+                    atomic_json(page_cache, {"fingerprint": page_cache_key,
+                                             "page": local.model_dump(mode="json")}, 0o600)
             page_start_global = document_cursor
             page_end_global = page_start_global + len(page_text)
-            if method == "ocr" and any(
-                    block.extraction_confidence is None
-                    or block.extraction_confidence < config.minimum_ocr_confidence
-                    for block in blocks):
-                flags.append("ocr_below_confidence")
-            if blank_page:
-                flags = [flag for flag in flags if flag != "insufficient_native_text"]
-                flags.append("blank_page")
-                unusable = False
-                status = ValueStatus.NOT_FOUND
-            else:
-                unusable = (not page_text.strip() or "ocr_unavailable" in flags
-                            or "ocr_page_failed" in flags or "ocr_returned_no_text" in flags
-                            or "ocr_below_confidence" in flags)
-                status = ValueStatus.MODEL_FAILED if unusable else ValueStatus.FOUND
-            if status == ValueStatus.MODEL_FAILED:
-                flags.extend(("page_text_unavailable", "canonical_page_unrecoverable"))
             pages.append(CanonicalPage(
                 page=page_number,
                 text=page_text,
                 document_start=page_start_global,
                 document_end=page_end_global,
-                extraction_method=("native" if blank_page else
-                                   (method if page_text.strip() else "failed")),
+                extraction_method=("blank_page" if blank_page else
+                                   (method if page_text.strip() else "page_unrecoverable")),
                 extraction_status=status,
                 quality_flags=sorted(set(flags)),
                 blocks=blocks,
@@ -230,10 +253,10 @@ def extract_canonical(record: DocumentRecord, config: OCRConfig,
             # Subsequent global offsets include the canonical page marker and separator.
             delta = len(marker)
             for block in blocks:
-                block.document_start += delta
-                block.document_end += delta
-            pages[-1].document_start += delta
-            pages[-1].document_end += delta
+                block.document_start = document_cursor + delta + block.page_start
+                block.document_end = document_cursor + delta + block.page_end
+            pages[-1].document_start = document_cursor + delta
+            pages[-1].document_end = document_cursor + delta + len(page_text)
             document_cursor += len(marker) + len(page_text) + 2
             document_parts.append("\n\n")
             document_flags.extend(flags)
@@ -241,6 +264,7 @@ def extract_canonical(record: DocumentRecord, config: OCRConfig,
         pdf.close()
     text = "".join(document_parts).rstrip()
     failed_pages = [page.page for page in pages if page.extraction_status == ValueStatus.MODEL_FAILED]
+    readable_pages = [page for page in pages if page.extraction_status == ValueStatus.FOUND]
     return CanonicalDocument(
         application_id=record.application_id,
         document_id=record.document_id,
@@ -250,8 +274,11 @@ def extract_canonical(record: DocumentRecord, config: OCRConfig,
         source_reference=record.document_id,
         text=text,
         pages=pages,
-        extraction_status=ValueStatus.MODEL_FAILED if failed_pages else ValueStatus.FOUND,
-        extraction_flags=sorted(set(document_flags + (["one_or_more_pages_failed"] if failed_pages else []))),
+        extraction_status=ValueStatus.FOUND if readable_pages else ValueStatus.MODEL_FAILED,
+        extraction_flags=sorted(set(document_flags +
+                                    (["partial_source", "one_or_more_pages_failed"]
+                                     if failed_pages and readable_pages else
+                                     ["one_or_more_pages_failed"] if failed_pages else []))),
     )
 
 

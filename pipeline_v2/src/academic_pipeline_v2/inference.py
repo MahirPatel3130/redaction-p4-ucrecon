@@ -143,6 +143,23 @@ class MockBackend:
         text = _source(prompt)
         if task == "cv":
             payload = self._cv(text)
+        elif task.startswith("cv_"):
+            full = self._cv(text)
+            if task == "cv_education":
+                payload = {"section": full["sections"]["education"],
+                           "mentions": full["mentions"]}
+            elif task == "cv_employment":
+                payload = {"section": full["sections"]["employment"],
+                           "mentions": full["mentions"]}
+            elif task == "cv_publications":
+                payload = {"section": full["sections"]["publications"],
+                           "mentions": full["mentions"]}
+            elif task == "cv_research":
+                payload = {"research_fields": full["research_fields"],
+                           "research_methods": full["research_methods"],
+                           "mentions": full["mentions"]}
+            else:
+                payload = full
         elif task == "letter":
             payload = self._letter(text)
         elif task == "privacy_candidate":
@@ -158,6 +175,15 @@ class MockBackend:
                                  else "named_identifier")}
                 for row in candidates
             ]}
+        elif task == "document_classification":
+            folded = text.casefold()
+            if "curriculum vitae" in folded or "education" in folded and "publication" in folded:
+                kind, reason = "cv", "academic_cv"
+            elif "recommend" in folded or "letter of reference" in folded:
+                kind, reason = "recommendation_letter", "recommendation_letter"
+            else:
+                kind, reason = "other", "other_document"
+            payload = {"document_type": kind, "confidence": 0.98, "reason_code": reason}
         else:
             payload = {}
         return ModelResponse(payload=payload, latency_seconds=time.monotonic() - started)

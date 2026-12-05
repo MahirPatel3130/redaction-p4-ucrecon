@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from . import PIPELINE_VERSION, PROMPT_VERSION, SCHEMA_VERSION
 from .checkpoints import CheckpointStore, stage_fingerprint
+from .classification import classify_document
 from .config import PipelineConfig
 from .contextual import assess_contextual_risk
 from .errors import ConfigurationError, ContractError, InferenceError, PipelineError
@@ -26,8 +27,8 @@ from .extraction import extract_canonical
 from .inference import create_backend
 from .inventory import build_inventory
 from .models import (
-    ApplicationRecord, CVExtraction, CanonicalDocument, DocumentRecord, DocumentType,
-    LetterExtraction, PrivacyResult, ValueStatus,
+    ApplicationRecord, CVExtraction, CanonicalDocument, DocumentClassification, DocumentRecord,
+    DocumentType, LetterExtraction, PrivacyResult, ValueStatus,
 )
 from .ner import create_ner_backend
 from .privacy import apply_replacements, validate_privacy
@@ -43,7 +44,6 @@ LOG = logging.getLogger(__name__)
 
 
 SEMANTIC_MAX_ATTEMPTS = 3
-SEMANTIC_MAX_CV_CHARACTERS = 24000
 CANONICAL_MAX_RECOVERY_ATTEMPTS = 2
 PERMANENT_SEMANTIC_FAILURES = {
     "canonical_page_unrecoverable",
@@ -83,12 +83,20 @@ def _bounded_results(executor: ThreadPoolExecutor, records: list[DocumentRecord]
         if not submit_one():
             break
     completed_since_trim = 0
+    completed_total = 0
+    last_completion = time.monotonic()
     while pending:
-        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        done, _ = wait(pending, timeout=60, return_when=FIRST_COMPLETED)
+        if not done:
+            LOG.info("Scheduler heartbeat pending=%d completed=%d seconds_since_completion=%.1f",
+                     len(pending), completed_total, time.monotonic() - last_completion)
+            continue
         for future in done:
             record = pending.pop(future)
             yield record, future.result()
             completed_since_trim += 1
+            completed_total += 1
+            last_completion = time.monotonic()
             submit_one()
         if completed_since_trim >= max(1, max_inflight):
             _release_worker_memory()
@@ -155,8 +163,37 @@ def load_inventory(config: PipelineConfig) -> tuple[list[ApplicationRecord], lis
 
 
 def _extraction_fingerprint(config: PipelineConfig, record: DocumentRecord) -> str:
-    return stage_fingerprint("canonical_text_v3_page_recovery_1", record.source_sha256,
+    return stage_fingerprint("canonical_text_v4_partial_page_1", record.source_sha256,
                              config.ocr.model_dump(mode="json"))
+
+
+def _reusable_canonical(config: PipelineConfig, record: DocumentRecord) -> CanonicalDocument | None:
+    """Load only a checksum-verified, complete canonical artifact from an earlier run."""
+    previous = config.reuse_canonical_from
+    if previous is None:
+        return None
+    root = previous / "protected" / "checkpoints" / record.document_id
+    metadata_path = root / "checkpoint.json"
+    artifact_path = root / "canonical.json"
+    if not metadata_path.is_file() or not artifact_path.is_file():
+        return None
+    try:
+        metadata = read_json(metadata_path)
+        if metadata.get("source_sha256") != record.source_sha256:
+            return None
+        expected = metadata.get("artifact_checksums", {}).get("canonical")
+        if not expected or sha256_file(artifact_path) != expected:
+            return None
+        canonical = CanonicalDocument.model_validate(read_json(artifact_path))
+        if canonical.source_sha256 != record.source_sha256:
+            return None
+        if canonical.extraction_status != ValueStatus.FOUND:
+            return None
+        if any(page.extraction_status == ValueStatus.MODEL_FAILED for page in canonical.pages):
+            return None
+        return canonical
+    except Exception:
+        return None
 
 
 def extract_stage(config: PipelineConfig, retry_failed: bool = False) -> list[CanonicalDocument]:
@@ -165,6 +202,8 @@ def extract_stage(config: PipelineConfig, retry_failed: bool = False) -> list[Ca
     store = CheckpointStore(protected, config.cache_fingerprint())
 
     def one(record: DocumentRecord) -> CanonicalDocument | None:
+        if record.duplicate_of_document_id:
+            return None
         checkpoint = store.load_metadata(record)
         stage_fp = _extraction_fingerprint(config, record)
         cached = store.load_artifact(checkpoint, "canonical", CanonicalDocument, stage_fp)
@@ -176,6 +215,15 @@ def extract_stage(config: PipelineConfig, retry_failed: bool = False) -> list[Ca
                 checkpoint.stage_fingerprints["canonical"] = stage_fp
                 store.save_metadata(checkpoint)
                 cached = compatible
+        if cached is None:
+            reusable = _reusable_canonical(config, record)
+            if reusable is not None:
+                store.save_artifact(checkpoint, "canonical", reusable, stage_fp)
+                atomic_json(protected / "raw_text" / f"{record.document_id}.json", {
+                    "document_id": record.document_id, "canonical_text": reusable.text,
+                    "pages": [page.model_dump(mode="json") for page in reusable.pages],
+                })
+                cached = reusable
         if cached is not None:
             recovery_attempts = checkpoint.retry_counts.get("canonical", 0)
             if (cached.extraction_status.value != "model_failed" or not retry_failed
@@ -183,7 +231,10 @@ def extract_stage(config: PipelineConfig, retry_failed: bool = False) -> list[Ca
                 return cached
         started = time.monotonic()
         try:
-            result = extract_canonical(record, config.ocr)
+            result = extract_canonical(
+                record, config.ocr,
+                page_cache_dir=store.document_root(record.document_id) / "canonical_pages",
+                page_cache_key=stage_fp)
             checkpoint.timings_seconds["canonical"] = time.monotonic() - started
             store.save_artifact(checkpoint, "canonical", result, stage_fp)
             if result.extraction_status.value == "model_failed":
@@ -211,13 +262,160 @@ def extract_stage(config: PipelineConfig, retry_failed: bool = False) -> list[Ca
             if result is not None:
                 results.append(result)
     LOG.info("Canonical extraction completed successful=%d failed=%d",
-             len(results), len(documents) - len(results))
+             len(results), sum(not row.duplicate_of_document_id for row in documents) - len(results))
     return sorted(results, key=lambda row: row.document_id)
 
 
+def _write_inventory(config: PipelineConfig, applications: list[ApplicationRecord],
+                     documents: list[DocumentRecord]) -> None:
+    atomic_json(config.output_root / "protected" / "inventory.json", {
+        "schema_version": SCHEMA_VERSION,
+        "pipeline_version": PIPELINE_VERSION,
+        "applications": [row.model_dump(mode="json") for row in applications],
+        "documents": [row.model_dump(mode="json") for row in documents],
+    })
+
+
+def _classification_fingerprint(config: PipelineConfig, canonical: CanonicalDocument) -> str:
+    return stage_fingerprint("document_classification_v1", PROMPT_VERSION, config.model.model,
+                             config.classification.model_dump(mode="json"),
+                             canonical.source_sha256)
+
+
+def classify_stage(config: PipelineConfig, backend: Any | None = None) -> tuple[
+        list[ApplicationRecord], list[DocumentRecord]]:
+    """Classify every distinct PDF and persist terminal, count-independent inventory metadata."""
+    protected, _ = prepare(config)
+    applications, documents = load_inventory(config)
+    store = CheckpointStore(protected, config.cache_fingerprint())
+    owned_backend = backend is None
+    backend = backend or create_backend(config.model)
+    by_id = {row.document_id: row for row in documents}
+    classifications: dict[str, DocumentClassification] = {}
+    try:
+        for record in documents:
+            if record.duplicate_of_document_id:
+                continue
+            checkpoint = store.load_metadata(record)
+            canonical = store.load_artifact(checkpoint, "canonical", CanonicalDocument,
+                                             _extraction_fingerprint(config, record))
+            if canonical is None:
+                classifications[record.document_id] = DocumentClassification(
+                    application_id=record.application_id, document_id=record.document_id,
+                    document_type=DocumentType.OTHER, confidence=1.0,
+                    source="deterministic", reason_code="canonical_unavailable")
+                continue
+            stage_fp = _classification_fingerprint(config, canonical)
+            cached = store.load_artifact(checkpoint, "classification",
+                                         DocumentClassification, stage_fp)
+            if cached is None:
+                try:
+                    cached, metrics = classify_document(
+                        record, canonical, backend, config.classification)
+                    checkpoint.metrics["classification"] = metrics
+                    store.save_artifact(checkpoint, "classification", cached, stage_fp)
+                except Exception as exc:
+                    LOG.error("Document classification failed document_id=%s error=%s",
+                              record.document_id, type(exc).__name__)
+                    cached = DocumentClassification(
+                        application_id=record.application_id, document_id=record.document_id,
+                        document_type=DocumentType.OTHER, confidence=1.0,
+                        source="deterministic", reason_code="classification_failed_excluded")
+                    store.save_artifact(checkpoint, "classification", cached, stage_fp)
+            classifications[record.document_id] = cached
+
+        for record in documents:
+            if record.duplicate_of_document_id:
+                original = classifications.get(record.duplicate_of_document_id)
+                if original is None:
+                    record.document_type = DocumentType.OTHER
+                    record.classification_confidence = 1.0
+                    record.classification_source = "duplicate"
+                    record.classification_status = "excluded"
+                else:
+                    record.document_type = original.document_type
+                    record.classification_confidence = original.confidence
+                    record.classification_source = "duplicate"
+                    record.classification_status = "excluded"
+                classifications[record.document_id] = DocumentClassification(
+                    application_id=record.application_id,
+                    document_id=record.document_id,
+                    document_type=record.document_type,
+                    confidence=record.classification_confidence or 1.0,
+                    source="duplicate", reason_code="exact_pdf_duplicate",
+                    duplicate_of_document_id=record.duplicate_of_document_id)
+                record.classification_reason_code = "exact_pdf_duplicate"
+                continue
+            result = classifications[record.document_id]
+            record.document_type = result.document_type
+            record.classification_confidence = result.confidence
+            record.classification_source = result.source
+            record.classification_status = (
+                "excluded" if result.document_type == DocumentType.OTHER else "classified")
+            record.classification_reason_code = result.reason_code
+
+        for application in applications:
+            rows = sorted((row for row in documents if row.application_id == application.application_id),
+                          key=lambda row: row.source_relative_path.casefold())
+            distinct = [row for row in rows if not row.duplicate_of_document_id]
+            cvs = [row for row in distinct if row.document_type == DocumentType.CV]
+            letters = [row for row in distinct if row.document_type == DocumentType.LETTER]
+            others = [row for row in distinct if row.document_type == DocumentType.OTHER]
+            for index, row in enumerate(cvs, 1):
+                row.cv_version_index = index
+                row.letter_index = None
+            for index, row in enumerate(letters, 1):
+                row.letter_index = index
+                row.cv_version_index = None
+            application.discovered_cv_count = sum(
+                row.document_type == DocumentType.CV for row in rows)
+            application.distinct_cv_count = len(cvs)
+            application.recommendation_letter_count = len(letters)
+            application.other_document_count = len(others)
+            flags = set(application.inventory_flags)
+            if not cvs:
+                flags.add("missing_classified_cv")
+            if len(cvs) > 1:
+                flags.add("multiple_distinct_cvs")
+            if len(letters) != 3:
+                flags.add("variable_recommendation_letter_count")
+            if others:
+                flags.add("other_documents_excluded")
+            application.inventory_flags = sorted(flags)
+            application.status = "inventory_flagged" if flags else "inventoried"
+            for row in rows:
+                row.inventory_flags = list(application.inventory_flags)
+        _write_inventory(config, applications, documents)
+        atomic_json(protected / "document_classifications.json", {
+            "schema_version": SCHEMA_VERSION,
+            "documents": [row.model_dump(mode="json") for row in classifications.values()],
+        })
+        LOG.info("Classification completed cv=%d letters=%d other=%d duplicates=%d",
+                 sum(row.document_type == DocumentType.CV and not row.duplicate_of_document_id
+                     for row in documents),
+                 sum(row.document_type == DocumentType.LETTER and not row.duplicate_of_document_id
+                     for row in documents),
+                 sum(row.document_type == DocumentType.OTHER and not row.duplicate_of_document_id
+                     for row in documents),
+                 sum(bool(row.duplicate_of_document_id) for row in documents))
+        return applications, documents
+    finally:
+        if owned_backend:
+            backend.close()
+
+
 def _semantic_fingerprint(config: PipelineConfig, canonical: CanonicalDocument) -> str:
-    return stage_fingerprint("semantic_v3_bounded_grounding_1", PROMPT_VERSION, config.model.model,
-                             config.model.backend, sha256_file(
+    return stage_fingerprint("semantic_v4_section_batches_1", PROMPT_VERSION, config.model.model,
+                             config.model.backend, {
+                                 "context_length": config.model.context_length,
+                                 "cv_max_tokens": config.model.cv_max_tokens,
+                                 "letter_max_tokens": config.model.letter_max_tokens,
+                                 "publication_batch_entries":
+                                     config.model.publication_batch_entries,
+                                 "publication_batch_characters":
+                                     config.model.publication_batch_characters,
+                                 "letter_chunk_characters": config.model.letter_chunk_characters,
+                             }, sha256_file(
                                  config.output_root / "protected" / "checkpoints" /
                                  canonical.document_id / "canonical.json"))
 
@@ -225,7 +423,7 @@ def _semantic_fingerprint(config: PipelineConfig, canonical: CanonicalDocument) 
 def _privacy_fingerprint(config: PipelineConfig, semantic_fp: str,
                          resolved: dict[str, Any]) -> str:
     policy = yaml.safe_load(config.privacy.policy_path.read_text(encoding="utf-8"))
-    return stage_fingerprint("privacy_v3_structured_ner_3", semantic_fp, config.model.model,
+    return stage_fingerprint("privacy_v4_conservative_ambiguity_1", semantic_fp, config.model.model,
                              fingerprint(policy), config.ner.model_dump(mode="json"),
                              resolved.get("mention_map", {}))
 
@@ -271,10 +469,12 @@ class _CanonicalArtifacts:
         if record is None:
             return None
         checkpoint = self.store.load_metadata(record)
-        return self.store.load_artifact(
+        value = self.store.load_artifact(
             checkpoint, "canonical", CanonicalDocument,
             _extraction_fingerprint(self.config, record),
         )
+        return value.model_copy(update={"document_type": record.document_type,
+                                        "letter_index": record.letter_index}) if value else None
 
 
 def _load_canonicals(config: PipelineConfig,
@@ -300,9 +500,10 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
     # packaging of documents that already have compatible semantic artifacts.
     if not semantic_ready_only:
         extract_stage(config, retry_failed=retry_failed)
+    backend = create_backend(config.model)
+    applications, documents = classify_stage(config, backend)
     canonicals = _load_canonicals(config, documents)
     store = CheckpointStore(protected, config.cache_fingerprint())
-    backend = create_backend(config.model)
     ner_backend = create_ner_backend(config.ner)
     semantic_ids: set[str] = set()
     semantic_metrics: dict[str, dict[str, Any]] = {}
@@ -312,22 +513,15 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
         if canonical is None:
             return "failed", record.document_id, {}
         checkpoint = store.load_metadata(record)
-        if canonical.extraction_status.value == "model_failed":
+        failed_pages = [page for page in canonical.pages
+                        if page.extraction_status == ValueStatus.MODEL_FAILED]
+        if canonical.extraction_status.value == "model_failed" or (
+                record.document_type == DocumentType.LETTER and failed_pages):
             if not (checkpoint.failure_stage == "semantic"
                     and checkpoint.failure_code == "canonical_page_unrecoverable"):
                 store.fail(checkpoint, "semantic", "canonical_page_unrecoverable")
             LOG.error("Semantic extraction blocked document_id=%s code=%s",
                       record.document_id, "canonical_page_unrecoverable")
-            return "permanent_failure", record.document_id, {}
-        if (record.document_type == DocumentType.CV
-                and len(canonical.text) > SEMANTIC_MAX_CV_CHARACTERS):
-            code = "semantic_document_complexity_limit_exceeded"
-            if not (checkpoint.failure_stage == "semantic" and checkpoint.failure_code == code):
-                store.fail(checkpoint, "semantic", code)
-            LOG.error(
-                "Semantic extraction skipped document_id=%s code=%s character_count=%d",
-                record.document_id, code, len(canonical.text),
-            )
             return "permanent_failure", record.document_id, {}
         stage_fp = _semantic_fingerprint(config, canonical)
         model_type = CVExtraction if record.document_type == DocumentType.CV else LetterExtraction
@@ -349,12 +543,26 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
                                                    config.model.cv_max_tokens,
                                                    config.privacy.maximum_repairs,
                                                    config.model.context_length,
-                                                   config.model.store_raw_responses)
+                                                   config.model.store_raw_responses,
+                                                   config.model.document_stage_timeout_seconds,
+                                                   publication_batch_characters=
+                                                   config.model.publication_batch_characters,
+                                                   publication_batch_entries=
+                                                   config.model.publication_batch_entries,
+                                                   part_cache_dir=store.document_root(
+                                                       record.document_id) / "semantic_parts",
+                                                   cache_fingerprint=stage_fp)
             else:
                 result, model_metrics = extract_letter(canonical, backend,
                                                        config.model.letter_max_tokens,
                                                        config.model.context_length,
-                                                       config.model.store_raw_responses)
+                                                       config.model.store_raw_responses,
+                                                       config.model.document_stage_timeout_seconds,
+                                                       letter_chunk_characters=
+                                                       config.model.letter_chunk_characters,
+                                                       part_cache_dir=store.document_root(
+                                                           record.document_id) / "semantic_parts",
+                                                       cache_fingerprint=stage_fp)
                 if result.extraction_status.value == "model_failed":
                     raise InferenceError("semantic_model_failed")
             raw_responses = model_metrics.pop("_raw_responses", [])
@@ -391,7 +599,10 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
     new_records: list[DocumentRecord] = []
     retry_records: list[DocumentRecord] = []
     permanent_records: list[DocumentRecord] = []
-    for record in documents:
+    semantic_documents = [row for row in documents
+                          if row.document_type in {DocumentType.CV, DocumentType.LETTER}
+                          and not row.duplicate_of_document_id]
+    for record in semantic_documents:
         checkpoint = store.load_metadata(record)
         if checkpoint.stages.get("semantic") == "completed":
             semantic_ids.add(record.document_id)
@@ -454,12 +665,51 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
                 )
     _release_worker_memory()
 
+    # Choose one deterministic primary CV only after semantic quality is known. All distinct
+    # versions remain available; this flag prevents accidental double-counting in analysis.
+    for application in applications:
+        candidates: list[tuple[tuple[int, int, float, int, str], DocumentRecord]] = []
+        for record in documents:
+            if (record.application_id != application.application_id
+                    or record.document_type != DocumentType.CV
+                    or record.duplicate_of_document_id):
+                continue
+            record.is_primary_cv = False
+            canonical = canonicals.get(record.document_id)
+            extraction = (_load_semantic_artifact(config, store, record, canonical)
+                          if canonical is not None else None)
+            if not isinstance(extraction, CVExtraction):
+                continue
+            sections = (extraction.education, extraction.employment, extraction.publications)
+            found_sections = sum(section.status == ValueStatus.FOUND for section in sections)
+            grounded_items = sum(len(section.items) for section in sections)
+            quality_flags = len(extraction.extraction_flags)
+            score = (found_sections, grounded_items,
+                     record.classification_confidence or 0.0, -quality_flags,
+                     record.document_id)
+            candidates.append((score, record))
+        if candidates:
+            # Stable document ID is a final tie-break; all earlier components are quality based.
+            selected = max(candidates, key=lambda row: row[0])[1]
+            selected.is_primary_cv = True
+            application.primary_cv_document_id = selected.document_id
+            application.inventory_flags = [flag for flag in application.inventory_flags
+                                           if flag != "no_successful_cv_extraction"]
+        else:
+            application.primary_cv_document_id = None
+            if application.distinct_cv_count and "no_successful_cv_extraction" not in \
+                    application.inventory_flags:
+                application.inventory_flags.append("no_successful_cv_extraction")
+                application.inventory_flags.sort()
+                application.status = "inventory_flagged"
+    _write_inventory(config, applications, documents)
+
     registry = EntityRegistry(config.state_root / "registry.sqlite")
     processed: list[dict[str, Any]] = []
     redactions: list[dict[str, Any]] = []
     timing_rows: list[dict[str, Any]] = []
     try:
-        for record in documents:
+        for record in semantic_documents:
             canonical = canonicals.get(record.document_id)
             extraction = (_load_semantic_artifact(config, store, record, canonical)
                           if canonical is not None else None)
@@ -546,14 +796,14 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
         with ThreadPoolExecutor(max_workers=config.model.max_inflight) as executor:
             privacy_attempted = 0
             for _, row in _bounded_results(
-                    executor, documents, privacy_one, config.model.max_inflight):
+                    executor, semantic_documents, privacy_one, config.model.max_inflight):
                 privacy_attempted += 1
                 if row:
                     processed.append(row)
-                if privacy_attempted % 25 == 0 or privacy_attempted == len(documents):
+                if privacy_attempted % 25 == 0 or privacy_attempted == len(semantic_documents):
                     LOG.info("Privacy progress attempted=%d completed=%d remaining=%d",
                              privacy_attempted, len(processed),
-                             len(documents) - privacy_attempted)
+                             len(semantic_documents) - privacy_attempted)
         _release_worker_memory()
 
         processed_ids = {row["document"].document_id for row in processed}
@@ -561,18 +811,23 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
             if record.document_id in processed_ids:
                 continue
             checkpoint = store.load_metadata(record)
+            excluded = bool(record.duplicate_of_document_id) or record.document_type in {
+                DocumentType.OTHER, DocumentType.UNCLASSIFIED}
+            reason = ("duplicate_document" if record.duplicate_of_document_id else
+                      "excluded_other_document" if excluded else "processing_failed")
             privacy = PrivacyResult(
                 application_id=record.application_id, document_id=record.document_id,
-                release_status="withheld", reason_codes=["processing_failed"],
+                release_status="withheld", reason_codes=[reason],
             )
             processed.append({"document": record, "canonical": None,
                               "extraction": None, "resolved": {},
                               "privacy": privacy, "deidentified_text": "", "redactions": [],
                               "page_count": 0, "ocr_page_count": 0,
                               "structured_mention_count": 0, "contextual_signature": [],
-                              "processing_status": "failed", "extraction_status":
-                              "failed" if record.document_id not in semantic_ids else "completed",
-                              "failure_code": checkpoint.failure_code})
+                              "processing_status": "excluded" if excluded else "failed",
+                              "extraction_status": "not_applicable" if excluded else
+                              ("failed" if record.document_id not in semantic_ids else "completed"),
+                              "failure_code": reason if excluded else checkpoint.failure_code})
         processed.sort(key=lambda row: row["document"].document_id)
         redactions = [redaction for row in processed for redaction in row.get("redactions", [])]
         write_jsonl(protected / "redactions.jsonl", redactions, 0o600)
@@ -581,6 +836,7 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
         for row in processed:
             document_id = row["document"].document_id
             checkpoint = store.load_metadata(row["document"])
+            classification_row = checkpoint.metrics.get("classification", {})
             semantic_row = semantic_metrics.get(document_id, {})
             privacy_row = row.get("privacy_metrics", {})
             timing_rows.append({
@@ -590,15 +846,21 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
                 "page_count": row.get("page_count", 0),
                 "ocr_page_count": row.get("ocr_page_count", 0),
                 "canonical_seconds": checkpoint.timings_seconds.get("canonical", 0.0),
+                "classification_seconds": classification_row.get("inference_seconds", 0.0),
                 "semantic_seconds": checkpoint.timings_seconds.get("semantic", 0.0),
                 "privacy_seconds": checkpoint.timings_seconds.get("privacy", 0.0),
-                "model_inference_seconds": (semantic_row.get("inference_seconds", 0.0)
+                "model_inference_seconds": (classification_row.get("inference_seconds", 0.0)
+                                            + semantic_row.get("inference_seconds", 0.0)
                                             + privacy_row.get("inference_seconds", 0.0)),
-                "input_tokens": (semantic_row.get("input_tokens", 0)
+                "input_tokens": (classification_row.get("input_tokens", 0)
+                                 + semantic_row.get("input_tokens", 0)
                                  + privacy_row.get("input_tokens", 0)),
-                "output_tokens": (semantic_row.get("output_tokens", 0)
+                "output_tokens": (classification_row.get("output_tokens", 0)
+                                  + semantic_row.get("output_tokens", 0)
                                   + privacy_row.get("output_tokens", 0)),
-                "model_calls": semantic_row.get("calls", 0) + privacy_row.get("calls", 0),
+                "model_calls": (classification_row.get("calls", 0)
+                                + semantic_row.get("calls", 0)
+                                + privacy_row.get("calls", 0)),
                 "repair_count": semantic_row.get("repairs", 0) + privacy_row.get("repairs", 0),
                 "structured_mention_count": row.get("structured_mention_count", 0),
                 "ner_backend": privacy_row.get("ner_backend", "none"),
@@ -637,9 +899,12 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
 def summarize(processed: list[dict[str, Any]], timings: list[dict[str, Any]]) -> dict[str, Any]:
     released = sum(row["privacy"].release_status == "validated_candidate" for row in processed)
     review_required = sum(row["privacy"].release_status == "review_required" for row in processed)
-    withheld = sum(row["privacy"].release_status == "withheld" for row in processed)
+    excluded = sum(row["processing_status"] == "excluded" for row in processed)
+    withheld = sum(row["privacy"].release_status == "withheld"
+                   and row["processing_status"] != "excluded" for row in processed)
     totals = [sum(float(row.get(key, 0.0)) for key in
-                  ("canonical_seconds", "semantic_seconds", "privacy_seconds")) for row in timings]
+                  ("canonical_seconds", "classification_seconds", "semantic_seconds",
+                   "privacy_seconds")) for row in timings]
     ordered = sorted(totals)
     def percentile(percent: float) -> float:
         if not ordered:
@@ -653,6 +918,7 @@ def summarize(processed: list[dict[str, Any]], timings: list[dict[str, Any]]) ->
         "released_document_count": released,
         "review_required_document_count": review_required,
         "withheld_document_count": withheld,
+        "excluded_document_count": excluded,
         "failed_document_count": sum(row["processing_status"] == "failed" for row in processed),
         "mean_document_seconds": statistics.fmean(totals) if totals else 0.0,
         "median_document_seconds": statistics.median(totals) if totals else 0.0,
@@ -686,6 +952,27 @@ def load_processed(config: PipelineConfig) -> tuple[list[dict[str, Any]], list[d
     try:
         for record in documents:
             checkpoint = store.load_metadata(record)
+            if record.duplicate_of_document_id or record.document_type not in {
+                    DocumentType.CV, DocumentType.LETTER}:
+                reason = ("duplicate_document" if record.duplicate_of_document_id else
+                          "excluded_other_document")
+                excluded_canonical = (None if record.duplicate_of_document_id else
+                    store.load_artifact(checkpoint, "canonical", CanonicalDocument,
+                                        _extraction_fingerprint(config, record)))
+                excluded_pages = len(excluded_canonical.pages) if excluded_canonical else 0
+                excluded_ocr = (sum(page.extraction_method == "ocr"
+                                    for page in excluded_canonical.pages)
+                                if excluded_canonical else 0)
+                privacy = PrivacyResult(
+                    application_id=record.application_id,
+                    document_id=record.document_id,
+                    release_status="withheld", reason_codes=[reason])
+                rows.append({"document": record, "canonical": None, "extraction": None,
+                             "resolved": {}, "privacy": privacy, "redactions": [],
+                             "deidentified_text": "", "processing_status": "excluded",
+                             "extraction_status": "not_applicable", "failure_code": reason,
+                             "page_count": excluded_pages, "ocr_page_count": excluded_ocr})
+                continue
             canonical = store.load_artifact(checkpoint, "canonical", CanonicalDocument,
                                             _extraction_fingerprint(config, record))
             if canonical is None:

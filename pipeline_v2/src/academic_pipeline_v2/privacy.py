@@ -333,9 +333,14 @@ def _classify_ner_candidates(document: CanonicalDocument, text: str, rows: list[
             source = row_by_id[candidate_id]
             decision = decisions.get(candidate_id)
             if decision is None:
+                fallback_type = (source.identifier_type if source.identifier_type in approved
+                                 else "unique_identifier")
+                accepted.append(RepairSpan(source.start, source.end, fallback_type,
+                                           "ambiguity_conservative", source.score))
                 findings.append(PrivacyFinding(
-                    finding_type="ner_candidate_unclassified", start=source.start, end=source.end,
-                    detector="model", grounded=True, disposition="review_required",
+                    finding_type="ambiguity_conservative_replacement", start=source.start,
+                    end=source.end, detector="model", grounded=True,
+                    disposition="confirmed", model_confidence=source.score,
                 ))
                 continue
             metrics["model_confidences"].append(decision.model_confidence)
@@ -350,9 +355,18 @@ def _classify_ner_candidates(document: CanonicalDocument, text: str, rows: list[
                     model_confidence=decision.model_confidence,
                 ))
             elif decision.decision == "review":
+                fallback_type = (decision.identifier_type
+                                 if decision.identifier_type in approved
+                                 else source.identifier_type
+                                 if source.identifier_type in approved
+                                 else "unique_identifier")
+                accepted.append(RepairSpan(
+                    source.start, source.end, fallback_type, "ambiguity_conservative",
+                    decision.model_confidence,
+                ))
                 findings.append(PrivacyFinding(
-                    finding_type="ambiguous_ner_candidate", start=source.start, end=source.end,
-                    detector="model", grounded=True, disposition="review_required",
+                    finding_type="ambiguity_conservative_replacement", start=source.start,
+                    end=source.end, detector="model", grounded=True, disposition="confirmed",
                     model_confidence=decision.model_confidence,
                 ))
             else:

@@ -10,6 +10,10 @@ from .util import sha256_file, stable_id
 
 
 CV_PATTERN = re.compile(r"(?:^|[^a-z])(?:cv|curriculum[ _-]?vitae)(?:[^a-z]|$)", re.IGNORECASE)
+LETTER_PATTERN = re.compile(
+    r"(?:^|[^a-z])(?:recommend(?:ation)?|reference|ref(?:erence)?[ _-]?letter|lor|letter)"
+    r"(?:[^a-z]|$)", re.IGNORECASE,
+)
 
 
 def build_inventory(config: PipelineConfig) -> tuple[list[ApplicationRecord], list[DocumentRecord]]:
@@ -39,20 +43,23 @@ def build_inventory(config: PipelineConfig) -> tuple[list[ApplicationRecord], li
                 key=lambda path: path.name.casefold(),
             )
             cvs = [path for path in pdfs if CV_PATTERN.search(path.stem)]
-            letters = [path for path in pdfs if path not in cvs]
             flags: list[str] = []
             if not cvs:
-                flags.append("missing_cv")
+                flags.append("no_filename_cv_candidate")
             elif len(cvs) > 1:
-                flags.append("multiple_cv_candidates")
-            if len(letters) not in {2, 3}:
-                flags.append("unexpected_recommendation_letter_count")
+                flags.append("multiple_filename_cv_candidates")
             selected: list[tuple[Path, DocumentType, int | None]] = []
-            if len(cvs) == 1:
-                selected.append((cvs[0], DocumentType.CV, None))
-            selected.extend((path, DocumentType.LETTER, index)
-                            for index, path in enumerate(letters, 1))
+            letter_index = 0
+            for path in pdfs:
+                if CV_PATTERN.search(path.stem):
+                    selected.append((path, DocumentType.CV, None))
+                elif LETTER_PATTERN.search(path.stem):
+                    letter_index += 1
+                    selected.append((path, DocumentType.LETTER, letter_index))
+                else:
+                    selected.append((path, DocumentType.UNCLASSIFIED, None))
             document_ids: list[str] = []
+            hashes: dict[str, str] = {}
             for path, document_type, letter_index in selected:
                 relative_document = f"{relative_app}/{path.name}"
                 doc_id = stable_id("document", f"{root_namespace}/{relative_document}")
@@ -60,6 +67,11 @@ def build_inventory(config: PipelineConfig) -> tuple[list[ApplicationRecord], li
                     raise ExtractionError("document_id_collision")
                 seen_documents.add(doc_id)
                 document_ids.append(doc_id)
+                source_hash = sha256_file(path)
+                duplicate_of = hashes.get(source_hash)
+                if duplicate_of is None:
+                    hashes[source_hash] = doc_id
+                source = "filename" if document_type != DocumentType.UNCLASSIFIED else "none"
                 documents.append(DocumentRecord(
                     application_id=app_id,
                     document_id=doc_id,
@@ -67,8 +79,14 @@ def build_inventory(config: PipelineConfig) -> tuple[list[ApplicationRecord], li
                     letter_index=letter_index,
                     source_path=str(path.resolve()),
                     source_relative_path=relative_document,
-                    source_sha256=sha256_file(path),
+                    source_sha256=source_hash,
                     inventory_flags=list(flags),
+                    classification_confidence=(0.99 if source == "filename" else None),
+                    classification_source=("duplicate" if duplicate_of else source),
+                    classification_status=("classified" if source == "filename" else "unclassified"),
+                    classification_reason_code=("filename_candidate" if source == "filename"
+                                                else None),
+                    duplicate_of_document_id=duplicate_of,
                 ))
             applications.append(ApplicationRecord(
                 application_id=app_id,

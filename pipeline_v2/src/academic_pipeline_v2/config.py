@@ -37,6 +37,10 @@ class ModelConfig(BaseModel):
     timeout_seconds: float = Field(600, gt=0)
     max_retries: int = Field(1, ge=0, le=3)
     store_raw_responses: bool = False
+    document_stage_timeout_seconds: float = Field(900, gt=0)
+    publication_batch_entries: int = Field(20, ge=1, le=100)
+    publication_batch_characters: int = Field(12000, ge=2000, le=50000)
+    letter_chunk_characters: int = Field(16000, ge=2000, le=60000)
 
     @field_validator("backend")
     @classmethod
@@ -52,6 +56,11 @@ class ModelConfig(BaseModel):
             if host not in {"127.0.0.1", "localhost", "::1"}:
                 raise ValueError("vLLM endpoint must be loopback-only")
         return self
+
+
+class ClassificationConfig(BaseModel):
+    minimum_confidence: float = Field(0.90, ge=0.5, le=1)
+    use_model_for_ambiguous: bool = True
 
 
 class NERConfig(BaseModel):
@@ -86,7 +95,7 @@ class PrivacyConfig(BaseModel):
     maximum_repairs: int = Field(2, ge=0, le=5)
     review_fraction: float = Field(0.10, gt=0, le=1)
     review_minimum: int = Field(20, ge=1)
-    require_human_review: bool = True
+    require_human_review: bool = False
 
 
 class PipelineConfig(BaseModel):
@@ -95,11 +104,13 @@ class PipelineConfig(BaseModel):
     input_roots: list[Path]
     output_root: Path
     state_root: Path
+    reuse_canonical_from: Path | None = None
     namespace: str = "academic-recruitment"
     cpu_workers: int = Field(4, ge=1)
     ocr: OCRConfig = Field(default_factory=OCRConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
     ner: NERConfig = Field(default_factory=NERConfig)
+    classification: ClassificationConfig = Field(default_factory=ClassificationConfig)
     privacy: PrivacyConfig
 
     @field_validator("input_roots")
@@ -112,7 +123,9 @@ class PipelineConfig(BaseModel):
     def resolved(self, config_path: Path) -> "PipelineConfig":
         base = config_path.resolve().parent
         data = self.model_dump()
-        for key in ("output_root", "state_root"):
+        for key in ("output_root", "state_root", "reuse_canonical_from"):
+            if data.get(key) is None:
+                continue
             path = Path(data[key])
             data[key] = path if path.is_absolute() else (base / path).resolve()
         data["input_roots"] = [path if Path(path).is_absolute() else (base / path).resolve()
@@ -135,6 +148,7 @@ class PipelineConfig(BaseModel):
         value = self.model_dump(mode="json")
         value.pop("output_root", None)
         value.pop("state_root", None)
+        value.pop("reuse_canonical_from", None)
         return fingerprint(value)
 
 

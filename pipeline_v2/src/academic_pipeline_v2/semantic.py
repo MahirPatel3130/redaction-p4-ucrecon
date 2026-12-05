@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
@@ -18,8 +20,8 @@ from .models import (
     ModelResponse, ProposedRelationship, PublicationAuthor, PublicationItem,
     PublicationSection, ValueStatus,
 )
-from .prompts import CV_PROMPT, LETTER_PROMPT, REPAIR_PROMPT
-from .util import stable_id
+from .prompts import LETTER_PROMPT
+from .util import atomic_json, fingerprint, read_json, stable_id
 
 
 LOG = logging.getLogger(__name__)
@@ -213,6 +215,69 @@ def _chunks(text: str, maximum_chars: int) -> list[tuple[int, str]]:
     return rows
 
 
+def _entry_bounded_chunks(text: str, maximum_chars: int,
+                          maximum_entries: int) -> list[tuple[int, str]]:
+    """Bound list-heavy CV batches by characters and nonblank source rows."""
+    rows: list[tuple[int, str]] = []
+    start = cursor = entries = 0
+    for line in text.splitlines(keepends=True):
+        next_cursor = cursor + len(line)
+        if line.strip():
+            entries += 1
+        if cursor > start and (next_cursor - start > maximum_chars
+                               or entries > maximum_entries):
+            rows.append((start, text[start:cursor]))
+            start = cursor
+            entries = 1 if line.strip() else 0
+        cursor = next_cursor
+    if start < len(text):
+        rows.append((start, text[start:]))
+    return rows or [(0, text)]
+
+
+CV_SECTION_HEADINGS = {
+    "education": re.compile(r"(?i)^\s*(education|academic training|degrees?)\s*:?[ \t]*$"),
+    "employment": re.compile(
+        r"(?i)^\s*(employment|professional experience|academic (appointments?|positions?)|"
+        r"appointments?|positions?)\s*:?[ \t]*$"),
+    "publications": re.compile(
+        r"(?i)^\s*(publications?|published papers?|working papers?|research papers?|"
+        r"books? and chapters?)\s*:?[ \t]*$"),
+    "research": re.compile(
+        r"(?i)^\s*(research (interests?|fields?|methods?)|fields? and methods?)\s*:?[ \t]*$"),
+}
+
+
+def _cv_section_ranges(text: str) -> list[tuple[str, int, str]]:
+    """Return known heading ranges; any short all-caps heading closes a range."""
+    lines = text.splitlines(keepends=True)
+    offsets: list[int] = []
+    cursor = 0
+    for line in lines:
+        offsets.append(cursor)
+        cursor += len(line)
+    headings: list[tuple[int, str | None]] = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        section = next((name for name, pattern in CV_SECTION_HEADINGS.items()
+                        if pattern.match(stripped)), None)
+        generic = bool(stripped and len(stripped) <= 80 and
+                       re.fullmatch(r"[A-Z0-9 &/(),.\-]+", stripped) and
+                       any(character.isalpha() for character in stripped))
+        if section or generic:
+            headings.append((index, section))
+    result: list[tuple[str, int, str]] = []
+    for position, (line_index, section) in enumerate(headings):
+        if section is None:
+            continue
+        end_index = headings[position + 1][0] if position + 1 < len(headings) else len(lines)
+        start = offsets[line_index]
+        end = offsets[end_index] if end_index < len(offsets) else len(text)
+        if text[start:end].strip():
+            result.append((section, start, text[start:end]))
+    return result
+
+
 def _shift_offsets(value: Any, offset: int) -> Any:
     if isinstance(value, dict):
         shifted = {}
@@ -233,7 +298,15 @@ def _merge_raw_cv(chunks: list[RawCV]) -> RawCV:
                "publications": RawPublicationSection}
     for name in ("education", "employment", "publications"):
         sources = [getattr(chunk.sections, name) for chunk in chunks]
-        items = [item for source in sources for item in source.items]
+        raw_items = [item for source in sources for item in source.items]
+        items = []
+        seen: set[str] = set()
+        for item in raw_items:
+            key = fingerprint({"start": item.start, "end": item.end,
+                               "payload": item.model_dump(mode="json", exclude={"model_confidence"})})
+            if key not in seen:
+                seen.add(key)
+                items.append(item)
         found = next((source for source in sources if source.status == "found"), None)
         failed = next((source for source in sources if source.status == "model_failed"), None)
         sections[name] = classes[name](
@@ -260,39 +333,20 @@ def _section_prompt(section: str, text: str) -> str:
     )
 
 
-def _section_specific_cv_chunk(backend: InferenceBackend, chunk: str,
-                               max_tokens: int) -> tuple[RawCV, list[Any]]:
-    """Bounded fallback for a chunk whose full CV contract exhausted generation."""
-    responses: list[Any] = []
-    section_limit = min(max_tokens, 4096)
-    publication_limit = min(max_tokens, 8192)
-    education, attempts = _validated_completion(
-        backend, "cv_education", _section_prompt("education", chunk),
-        RawEducationPayload, section_limit)
-    responses.extend(attempts)
-    employment, attempts = _validated_completion(
-        backend, "cv_employment", _section_prompt("employment", chunk),
-        RawEmploymentPayload, section_limit)
-    responses.extend(attempts)
-    publications, attempts = _validated_completion(
-        backend, "cv_publications", _section_prompt("publications", chunk),
-        RawPublicationPayload, publication_limit)
-    responses.extend(attempts)
-    research, attempts = _validated_completion(
-        backend, "cv_research", _section_prompt("research fields and methods", chunk),
-        RawResearchPayload, section_limit)
-    responses.extend(attempts)
-    return RawCV(
-        sections=RawSections(
-            education=education.section,
-            employment=employment.section,
-            publications=publications.section,
-        ),
-        research_fields=research.research_fields,
-        research_methods=research.research_methods,
-        mentions=(education.mentions + employment.mentions + publications.mentions
-                  + research.mentions),
-    ), responses
+def _cached_completion(cache_dir: Path | None, cache_name: str, cache_key: str,
+                       backend: InferenceBackend, task: str, prompt: str,
+                       contract: type[RawModel], max_tokens: int) -> tuple[RawModel, list[Any]]:
+    path = cache_dir / f"{cache_name}.json" if cache_dir else None
+    if path and path.exists():
+        payload = read_json(path)
+        if payload.get("fingerprint") == cache_key:
+            return contract.model_validate(payload["payload"]), []
+    result, attempts = _validated_completion(backend, task, prompt, contract, max_tokens)
+    if path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json(path, {"fingerprint": cache_key,
+                           "payload": result.model_dump(mode="json")}, 0o600)
+    return result, attempts
 
 
 def _merge_raw_letters(chunks: list[RawLetter]) -> RawLetter:
@@ -422,8 +476,18 @@ def _field(document: CanonicalDocument, raw: RawField, derived: bool = False,
             status = ValueStatus.UNCERTAIN
     elif derived:
         flags.append("controlled_or_derived_value")
+    null_reason = None
+    if value is None:
+        null_reason = {
+            ValueStatus.NOT_FOUND: "source_absent",
+            ValueStatus.NOT_APPLICABLE: "not_applicable",
+            ValueStatus.MODEL_FAILED: "model_failed",
+            ValueStatus.UNCERTAIN: "ungrounded_value_rejected",
+        }.get(status, "source_absent")
     return ExtractedField(value=value, status=status, model_confidence=raw.model_confidence,
-                          evidence=evidence, validation_flags=flags)
+                          evidence=evidence, validation_flags=flags,
+                          confidence_source="derived" if derived else "model",
+                          null_reason=null_reason)
 
 
 def _item_evidence(document: CanonicalDocument, start: int | None,
@@ -600,15 +664,35 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
                max_tokens: int, maximum_repairs: int,
                context_length: int = 32768, capture_raw_responses: bool = False,
                document_time_limit_seconds: float = 600.0,
-               maximum_chunks: int = 12) -> tuple[CVExtraction, dict[str, Any]]:
+               maximum_chunks: int = 100, publication_batch_characters: int = 12000,
+               publication_batch_entries: int = 20,
+               part_cache_dir: Path | None = None,
+               cache_fingerprint: str = "") -> tuple[CVExtraction, dict[str, Any]]:
     started = time.monotonic()
     inventory = section_inventory(document.text)
     # Dense publication lists expand substantially in the structured response. Keep CV
     # chunks bounded even when the model has a large input context so generation cannot
     # consume the entire output budget before closing the JSON object.
-    cv_chunk_chars = max(1000, min(2000, int((context_length - max_tokens - 2048) * 2.5)))
-    chunks = _chunks(document.text, cv_chunk_chars)
-    if len(chunks) > maximum_chunks:
+    cv_chunk_chars = max(2000, min(publication_batch_characters,
+                                  int((context_length - max_tokens - 2048) * 2.5)))
+    ranges = _cv_section_ranges(document.text)
+    work: list[tuple[int, str, set[str]]] = []
+    if ranges:
+        for section, section_offset, section_text in ranges:
+            batch_entries = publication_batch_entries if section == "publications" else 60
+            for local_offset, chunk in _entry_bounded_chunks(
+                    section_text, cv_chunk_chars, batch_entries):
+                work.append((section_offset + local_offset, chunk, {section}))
+        # Contact details and research descriptors often live outside formal sections.
+        # One bounded research/mention pass preserves those signals without invoking
+        # every semantic contract over the whole CV.
+        for offset, chunk in _chunks(document.text, max(cv_chunk_chars, 16000)):
+            work.append((offset, chunk, {"research"}))
+    else:
+        work = [(offset, chunk, {"education", "employment", "publications", "research"})
+                for offset, chunk in _entry_bounded_chunks(
+                    document.text, cv_chunk_chars, publication_batch_entries)]
+    if len(work) > maximum_chunks:
         raise InferenceError("semantic_document_complexity_limit_exceeded")
     call_count = input_tokens = output_tokens = 0
     inference_seconds = 0.0
@@ -625,34 +709,80 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
         if capture_raw_responses:
             raw_responses.extend(row.payload for row in attempts)
 
-    for offset, chunk in chunks:
+    def extract_chunk(offset: int, chunk: str, index: int, pass_number: int = 1,
+                      selected: set[str] | None = None) -> RawCV:
+        nonlocal section_fallback_chunks
         if time.monotonic() - started > document_time_limit_seconds:
             raise InferenceError("semantic_document_time_limit_exceeded")
-        prompt = CV_PROMPT.format(inventory=json.dumps(inventory, sort_keys=True), text=chunk)
-        try:
-            validated, attempts = _validated_completion(
-                backend, "cv", prompt, RawCV, max_tokens)
-        except InferenceError as exc:
-            if str(exc) != "model_output_truncated":
-                raise
-            validated, attempts = _section_specific_cv_chunk(backend, chunk, max_tokens)
-            section_fallback_chunks += 1
+        selected = selected or {"education", "employment", "publications", "research"}
+        contracts = {
+            "education": (RawEducationPayload, min(max_tokens, 4096)),
+            "employment": (RawEmploymentPayload, min(max_tokens, 4096)),
+            "publications": (RawPublicationPayload, min(max_tokens, 8192)),
+            "research": (RawResearchPayload, min(max_tokens, 4096)),
+        }
+        values: dict[str, Any] = {}
+        all_attempts: list[Any] = []
+        for section, (contract, token_limit) in contracts.items():
+            if section not in selected:
+                continue
+            prompt = _section_prompt(
+                "research fields and methods" if section == "research" else section, chunk)
+            if pass_number == 2:
+                prompt += "\nCOVERAGE_REPAIR: Return only grounded entries or fields omitted by pass 1."
+            key = fingerprint([cache_fingerprint, section, index, pass_number, chunk])
+            value, attempts = _cached_completion(
+                part_cache_dir, f"chunk_{index:04d}_{section}_pass_{pass_number}", key,
+                backend, f"cv_{section}", prompt, contract, token_limit)
+            values[section] = value
+            all_attempts.extend(attempts)
+        collect(all_attempts)
+        section_fallback_chunks += 1
+        empty_confidence = 0.99
+        education = values.get("education") or RawEducationPayload(
+            section=RawEducationSection(status="not_found", model_confidence=empty_confidence,
+                                        not_found_reason="not requested"))
+        employment = values.get("employment") or RawEmploymentPayload(
+            section=RawEmploymentSection(status="not_found", model_confidence=empty_confidence,
+                                         not_found_reason="not requested"))
+        publications = values.get("publications") or RawPublicationPayload(
+            section=RawPublicationSection(status="not_found", model_confidence=empty_confidence,
+                                          not_found_reason="not requested"))
+        research = values.get("research") or RawResearchPayload()
+        validated = RawCV(
+            sections=RawSections(education=education.section, employment=employment.section,
+                                 publications=publications.section),
+            research_fields=research.research_fields,
+            research_methods=research.research_methods,
+            mentions=(education.mentions + employment.mentions + publications.mentions
+                      + research.mentions),
+        )
         if time.monotonic() - started > document_time_limit_seconds:
             raise InferenceError("semantic_document_time_limit_exceeded")
-        collect(attempts)
         shifted = RawCV.model_validate(_shift_offsets(validated.model_dump(), offset))
+        return shifted
+
+    for index, (offset, chunk, selected) in enumerate(work):
+        shifted = extract_chunk(offset, chunk, index, selected=selected)
         raw = shifted if raw is None else _merge_raw_cv([raw, shifted])
-        del attempts, validated, shifted, prompt, chunk
+        del shifted, chunk
     if raw is None:
         raise InferenceError("semantic_document_empty")
     result = _parse_cv(document, raw, inventory)
     repairs = 0
-    while len(chunks) == 1 and result.extraction_flags and repairs < maximum_repairs:
-        issues = ",".join(result.extraction_flags)
-        validated, attempts = _validated_completion(
-            backend, "cv", REPAIR_PROMPT.format(issues=issues, text=document.text), RawCV, max_tokens)
-        collect(attempts)
-        candidate = _parse_cv(document, validated, inventory)
+    while result.extraction_flags and repairs < min(1, maximum_repairs):
+        affected = {flag.split(":", 1)[0] for flag in result.extraction_flags}
+        selected = {"research" if name == "research" else name for name in affected}
+        repair_raw: RawCV | None = None
+        for index, (offset, chunk, scheduled) in enumerate(work):
+            requested = scheduled & selected
+            if not requested:
+                continue
+            repaired_chunk = extract_chunk(offset, chunk, index, 2, requested)
+            repair_raw = repaired_chunk if repair_raw is None else _merge_raw_cv(
+                [repair_raw, repaired_chunk])
+        candidate_raw = _merge_raw_cv([raw, repair_raw]) if repair_raw else raw
+        candidate = _parse_cv(document, candidate_raw, inventory)
         repairs += 1
         if len(candidate.extraction_flags) < len(result.extraction_flags):
             result = candidate
@@ -662,9 +792,10 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
                     "input_tokens": input_tokens,
                     "output_tokens": output_tokens,
                     "inference_seconds": inference_seconds,
-                    "chunk_count": len(chunks),
+                    "chunk_count": len(work),
                     "section_fallback_chunk_count": section_fallback_chunks,
-                    "publication_batch_count": len(chunks) if section_fallback_chunks else 0,
+                    "publication_batch_count": sum(
+                        "publications" in selected for _, _, selected in work),
                     "_raw_responses": raw_responses}
 
 
@@ -672,21 +803,27 @@ def extract_letter(document: CanonicalDocument, backend: InferenceBackend,
                    max_tokens: int, context_length: int = 32768,
                    capture_raw_responses: bool = False,
                    document_time_limit_seconds: float = 600.0,
-                   maximum_chunks: int = 40) -> tuple[LetterExtraction, dict[str, Any]]:
+                   maximum_chunks: int = 100, letter_chunk_characters: int = 16000,
+                   part_cache_dir: Path | None = None,
+                   cache_fingerprint: str = "") -> tuple[LetterExtraction, dict[str, Any]]:
     started = time.monotonic()
     call_count = input_tokens = output_tokens = 0
     inference_seconds = 0.0
     raw_responses: list[dict[str, Any]] = []
     raw: RawLetter | None = None
-    letter_chunk_chars = max(8000, min(60000, int((context_length - max_tokens - 2048) * 2.5)))
+    letter_chunk_chars = max(2000, min(letter_chunk_characters,
+                                      int((context_length - max_tokens - 2048) * 2.5)))
     chunks = _chunks(document.text, letter_chunk_chars)
     if len(chunks) > maximum_chunks:
         raise InferenceError("semantic_document_complexity_limit_exceeded")
-    for offset, chunk in chunks:
+    for index, (offset, chunk) in enumerate(chunks):
         if time.monotonic() - started > document_time_limit_seconds:
             raise InferenceError("semantic_document_time_limit_exceeded")
-        validated, attempts = _validated_completion(
-            backend, "letter", LETTER_PROMPT.format(text=chunk), RawLetter, max_tokens)
+        prompt = LETTER_PROMPT.format(text=chunk)
+        key = fingerprint([cache_fingerprint, "letter", index, chunk])
+        validated, attempts = _cached_completion(
+            part_cache_dir, f"chunk_{index:04d}_letter", key, backend, "letter", prompt,
+            RawLetter, max_tokens)
         if time.monotonic() - started > document_time_limit_seconds:
             raise InferenceError("semantic_document_time_limit_exceeded")
         call_count += len(attempts)
