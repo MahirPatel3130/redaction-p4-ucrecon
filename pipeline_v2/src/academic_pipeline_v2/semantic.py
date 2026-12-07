@@ -10,12 +10,13 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from . import SCHEMA_VERSION
+from .cv_candidates import batch_candidates, generate_cv_candidates
 from .detectors import deterministic_spans, section_inventory
 from .errors import InferenceError
 from .extraction import page_for_offset, text_hash
 from .inference import InferenceBackend
 from .models import (
-    CVExtraction, CanonicalDocument, EducationItem, EducationSection, EmploymentItem,
+    CVExtraction, CandidateCoverage, CanonicalDocument, EducationItem, EducationSection, EmploymentItem,
     EmploymentSection, EntityMention, EvidenceSpan, ExtractedField, LetterExtraction,
     ModelResponse, ProposedRelationship, PublicationAuthor, PublicationItem,
     PublicationSection, ValueStatus,
@@ -325,9 +326,27 @@ def _merge_raw_cv(chunks: list[RawCV]) -> RawCV:
 
 
 def _section_prompt(section: str, text: str) -> str:
+    controlled = {
+        "employment": (
+            "job_category must be one of academic_faculty, academic_staff, research, teaching, "
+            "administration, industry, government, nonprofit, student, postdoctoral, other. "
+            "position_type must be one of faculty, staff, research, teaching, administrative, "
+            "postdoctoral, student, industry, government, nonprofit, other. Always copy the exact "
+            "source job title separately into original_title."
+        ),
+        "publications": (
+            "publication_type must be one of journal_article, conference_paper, book, "
+            "book_chapter, working_paper, preprint, report, thesis, dissertation, review, "
+            "editorial, other."
+        ),
+        "education": (
+            "Copy the exact source degree into degree_type; normalization is performed later."
+        ),
+    }.get(section, "")
     return (
         f"TASK=cv_{section}_extraction\n"
         f"Extract only {section} data and identifying mentions supported by this CV text. "
+        f"{controlled} "
         "Use exact offsets relative to SOURCE_TEXT. Return a compact, complete object matching "
         "the supplied schema; do not return other CV sections.\n\nSOURCE_TEXT:\n" + text
     )
@@ -670,28 +689,53 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
                cache_fingerprint: str = "") -> tuple[CVExtraction, dict[str, Any]]:
     started = time.monotonic()
     inventory = section_inventory(document.text)
+    candidates = generate_cv_candidates(document.document_id, document.text)
+    candidate_records = {row.candidate_id: row.public_record() for row in candidates}
+    for section_name in ("education", "employment", "publications"):
+        inventory.setdefault(section_name, {})["candidate_entry_count"] = sum(
+            row.section == section_name for row in candidates)
     # Dense publication lists expand substantially in the structured response. Keep CV
     # chunks bounded even when the model has a large input context so generation cannot
     # consume the entire output budget before closing the JSON object.
     cv_chunk_chars = max(2000, min(publication_batch_characters,
                                   int((context_length - max_tokens - 2048) * 2.5)))
     ranges = _cv_section_ranges(document.text)
-    work: list[tuple[int, str, set[str]]] = []
+    work: list[tuple[int, str, set[str], tuple[str, ...]]] = []
     if ranges:
-        for section, section_offset, section_text in ranges:
-            batch_entries = publication_batch_entries if section == "publications" else 60
-            for local_offset, chunk in _entry_bounded_chunks(
-                    section_text, cv_chunk_chars, batch_entries):
-                work.append((section_offset + local_offset, chunk, {section}))
+        for section in ("education", "employment", "publications"):
+            section_candidates = [row for row in candidates if row.section == section]
+            batch_entries = min(publication_batch_entries, 8) if section == "publications" else 4
+            for offset, chunk, candidate_ids in batch_candidates(
+                    section_candidates, document.text, batch_entries, cv_chunk_chars):
+                work.append((offset, chunk, {section}, candidate_ids))
+            # A heading-positive region with no generated entry still receives one bounded
+            # interpretation pass. This prevents candidate-generation misses from becoming
+            # false `not_found` sections.
+            if not section_candidates:
+                for range_section, section_offset, section_text in ranges:
+                    if range_section != section:
+                        continue
+                    for local_offset, chunk in _chunks(section_text, cv_chunk_chars):
+                        work.append((section_offset + local_offset, chunk, {section}, ()))
         # Contact details and research descriptors often live outside formal sections.
         # One bounded research/mention pass preserves those signals without invoking
         # every semantic contract over the whole CV.
         for offset, chunk in _chunks(document.text, max(cv_chunk_chars, 16000)):
-            work.append((offset, chunk, {"research"}))
+            work.append((offset, chunk, {"research"}, ()))
     else:
-        work = [(offset, chunk, {"education", "employment", "publications", "research"})
-                for offset, chunk in _entry_bounded_chunks(
-                    document.text, cv_chunk_chars, publication_batch_entries)]
+        for section in ("education", "employment", "publications"):
+            section_candidates = [row for row in candidates if row.section == section]
+            batch_entries = min(publication_batch_entries, 8) if section == "publications" else 4
+            for offset, chunk, candidate_ids in batch_candidates(
+                    section_candidates, document.text, batch_entries, cv_chunk_chars):
+                work.append((offset, chunk, {section}, candidate_ids))
+        if not candidates:
+            work = [(offset, chunk, {"education", "employment", "publications", "research"}, ())
+                    for offset, chunk in _entry_bounded_chunks(
+                        document.text, cv_chunk_chars, min(publication_batch_entries, 8))]
+        else:
+            for offset, chunk in _chunks(document.text, max(cv_chunk_chars, 16000)):
+                work.append((offset, chunk, {"research"}, ()))
     if len(work) > maximum_chunks:
         raise InferenceError("semantic_document_complexity_limit_exceeded")
     call_count = input_tokens = output_tokens = 0
@@ -699,6 +743,9 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
     raw_responses: list[dict[str, Any]] = []
     raw: RawCV | None = None
     section_fallback_chunks = 0
+    successful_chunks = 0
+    failed_candidate_ids: set[str] = set()
+    failure_codes: list[str] = []
 
     def collect(attempts: list[ModelResponse]) -> None:
         nonlocal call_count, input_tokens, output_tokens, inference_seconds
@@ -762,23 +809,48 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
         shifted = RawCV.model_validate(_shift_offsets(validated.model_dump(), offset))
         return shifted
 
-    for index, (offset, chunk, selected) in enumerate(work):
-        shifted = extract_chunk(offset, chunk, index, selected=selected)
+    for index, (offset, chunk, selected, candidate_ids) in enumerate(work):
+        try:
+            shifted = extract_chunk(offset, chunk, index, selected=selected)
+        except Exception as exc:
+            code = str(exc) if isinstance(exc, InferenceError) else type(exc).__name__
+            failure_codes.append(code)
+            failed_candidate_ids.update(candidate_ids)
+            for candidate_id in candidate_ids:
+                candidate_records[candidate_id]["disposition"] = "interpretation_failure"
+                candidate_records[candidate_id]["failure_code"] = code
+            LOG.warning("CV batch failed document_id=%s sections=%s candidate_count=%d code=%s",
+                        document.document_id, ",".join(sorted(selected)), len(candidate_ids), code)
+            continue
+        successful_chunks += 1
         raw = shifted if raw is None else _merge_raw_cv([raw, shifted])
         del shifted, chunk
     if raw is None:
-        raise InferenceError("semantic_document_empty")
+        raise InferenceError(failure_codes[0] if failure_codes else "semantic_document_empty")
     result = _parse_cv(document, raw, inventory)
     repairs = 0
     while result.extraction_flags and repairs < min(1, maximum_repairs):
         affected = {flag.split(":", 1)[0] for flag in result.extraction_flags}
         selected = {"research" if name == "research" else name for name in affected}
         repair_raw: RawCV | None = None
-        for index, (offset, chunk, scheduled) in enumerate(work):
+        unresolved_ids: set[str] = set(failed_candidate_ids)
+        for row in candidates:
+            section = getattr(result, row.section)
+            if not any(any(ev.start < row.end and ev.end > row.start for ev in item.evidence)
+                       for item in section.items):
+                unresolved_ids.add(row.candidate_id)
+        for index, (offset, chunk, scheduled, candidate_ids) in enumerate(work):
             requested = scheduled & selected
             if not requested:
                 continue
-            repaired_chunk = extract_chunk(offset, chunk, index, 2, requested)
+            if candidate_ids and not unresolved_ids.intersection(candidate_ids):
+                continue
+            try:
+                repaired_chunk = extract_chunk(offset, chunk, index, 2, requested)
+            except Exception as exc:
+                code = str(exc) if isinstance(exc, InferenceError) else type(exc).__name__
+                failure_codes.append(code)
+                continue
             repair_raw = repaired_chunk if repair_raw is None else _merge_raw_cv(
                 [repair_raw, repaired_chunk])
         candidate_raw = _merge_raw_cv([raw, repair_raw]) if repair_raw else raw
@@ -788,14 +860,64 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
             result = candidate
         else:
             break
+    coverage: dict[str, CandidateCoverage] = {}
+    for section_name in ("education", "employment", "publications"):
+        section_candidates = [row for row in candidates if row.section == section_name]
+        section = getattr(result, section_name)
+        grounded_items = sum(bool(item.evidence) for item in section.items)
+        accepted_candidate_ids: set[str] = set()
+        for row in section_candidates:
+            matched = any(any(ev.start < row.end and ev.end > row.start for ev in item.evidence)
+                          for item in section.items)
+            if matched:
+                candidate_records[row.candidate_id]["disposition"] = "accepted_item"
+                accepted_candidate_ids.add(row.candidate_id)
+            elif row.candidate_id not in failed_candidate_ids:
+                disposition = "non_item" if row.boundary_quality == "uncertain" else "unresolved"
+                candidate_records[row.candidate_id]["disposition"] = disposition
+        non_items = sum(candidate_records[row.candidate_id]["disposition"] == "non_item"
+                        for row in section_candidates)
+        failed_rows = sum(candidate_records[row.candidate_id]["disposition"] ==
+                          "interpretation_failure" for row in section_candidates)
+        unresolved = sum(candidate_records[row.candidate_id]["disposition"] == "unresolved"
+                         for row in section_candidates)
+        coverage[section_name] = CandidateCoverage(
+            candidate_count=len(section_candidates),
+            attempted_count=len(section_candidates),
+            accepted_item_count=len(section.items),
+            grounded_item_count=grounded_items,
+            non_item_count=non_items,
+            unresolved_count=unresolved,
+            failed_count=failed_rows,
+        )
+        if unresolved or failed_rows:
+            flag = f"{section_name}:candidate_accounting_incomplete"
+            if flag not in result.extraction_flags:
+                result.extraction_flags.append(flag)
+            if section.status == ValueStatus.NOT_FOUND:
+                updated_section = section.model_copy(update={
+                    "status": ValueStatus.UNCERTAIN,
+                    "not_found_reason": "Candidate evidence remains unresolved",
+                    "validation_flags": sorted(set(
+                        section.validation_flags + ["candidate_accounting_incomplete"])),
+                })
+                result = result.model_copy(update={section_name: updated_section})
+    result = result.model_copy(update={
+        "candidate_coverage": coverage,
+        "extraction_flags": sorted(set(result.extraction_flags)),
+    })
     return result, {"calls": call_count, "repairs": repairs,
                     "input_tokens": input_tokens,
                     "output_tokens": output_tokens,
                     "inference_seconds": inference_seconds,
                     "chunk_count": len(work),
+                    "successful_chunk_count": successful_chunks,
+                    "failed_chunk_count": len(failure_codes),
                     "section_fallback_chunk_count": section_fallback_chunks,
                     "publication_batch_count": sum(
-                        "publications" in selected for _, _, selected in work),
+                        "publications" in selected for _, _, selected, _ in work),
+                    "candidate_count": len(candidates),
+                    "_candidate_ledger": list(candidate_records.values()),
                     "_raw_responses": raw_responses}
 
 

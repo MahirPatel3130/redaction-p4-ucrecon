@@ -84,8 +84,22 @@ def main() -> int:
     config["input_roots"] = [str(path) for path in recruitment_roots]
     config["output_root"] = str(args.run_root)
     config["state_root"] = str(args.state_root)
-    config["namespace"] = "ucr_economics_final_v2_smoke"
+    # Preserve the production namespace so stable application/document IDs match the
+    # checksum-verified artifacts being reused. The output/state roots still isolate the run.
+    previous_inventory = args.previous_run / "protected" / "inventory.json"
+    namespace = "ucr_economics_final_v2_production"
+    if previous_inventory.is_file():
+        previous_payload = json.loads(previous_inventory.read_text(encoding="utf-8"))
+        previous_applications = previous_payload.get("applications", [])
+        if previous_applications:
+            source_namespace = str(previous_applications[0].get("source_root_namespace", ""))
+            root_name = Path(str(config["input_roots"][0])).name
+            suffix = f":{root_name}"
+            if source_namespace.endswith(suffix):
+                namespace = source_namespace[:-len(suffix)]
+    config["namespace"] = namespace
     config["reuse_canonical_from"] = str(args.previous_run)
+    config["reuse_semantic_from"] = str(args.previous_run)
     config["privacy"]["require_human_review"] = False
     args.config.parent.mkdir(parents=True, exist_ok=True)
     args.config.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")

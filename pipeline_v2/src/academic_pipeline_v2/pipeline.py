@@ -405,7 +405,10 @@ def classify_stage(config: PipelineConfig, backend: Any | None = None) -> tuple[
 
 
 def _semantic_fingerprint(config: PipelineConfig, canonical: CanonicalDocument) -> str:
-    return stage_fingerprint("semantic_v4_section_batches_1", PROMPT_VERSION, config.model.model,
+    stage_name = ("semantic_cv_v5_candidate_ledger_1"
+                  if canonical.document_type == DocumentType.CV
+                  else "semantic_v4_section_batches_1")
+    return stage_fingerprint(stage_name, PROMPT_VERSION, config.model.model,
                              config.model.backend, {
                                  "context_length": config.model.context_length,
                                  "cv_max_tokens": config.model.cv_max_tokens,
@@ -491,6 +494,38 @@ def _load_semantic_artifact(config: PipelineConfig, store: CheckpointStore,
                                _semantic_fingerprint(config, canonical))
 
 
+def _reusable_letter_semantic(config: PipelineConfig, record: DocumentRecord,
+                              canonical: CanonicalDocument,
+                              stage_fp: str) -> LetterExtraction | None:
+    """Import a compatible, checksum-verified letter extraction into a new run.
+
+    CV artifacts are deliberately never imported here because V2.2 changes the CV contract.
+    """
+    previous = config.reuse_semantic_from
+    if previous is None or record.document_type != DocumentType.LETTER:
+        return None
+    root = previous / "protected" / "checkpoints" / record.document_id
+    metadata_path = root / "checkpoint.json"
+    artifact_path = root / "semantic.json"
+    if not metadata_path.is_file() or not artifact_path.is_file():
+        return None
+    try:
+        metadata = read_json(metadata_path)
+        if metadata.get("source_sha256") != record.source_sha256:
+            return None
+        if metadata.get("stage_fingerprints", {}).get("semantic") != stage_fp:
+            return None
+        expected = metadata.get("artifact_checksums", {}).get("semantic")
+        if not expected or sha256_file(artifact_path) != expected:
+            return None
+        extraction = LetterExtraction.model_validate(read_json(artifact_path))
+        if extraction.document_id != record.document_id:
+            return None
+        return extraction
+    except Exception:
+        return None
+
+
 def process_stage(config: PipelineConfig, retry_failed: bool = False,
                   semantic_ready_only: bool = False) -> dict[str, Any]:
     protected, metrics = prepare(config)
@@ -536,6 +571,23 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
             return "cached", record.document_id, {
                 **checkpoint.metrics.get("semantic", {}), "cached": True,
             }
+        reusable_letter = _reusable_letter_semantic(
+            config, record, canonical, stage_fp) if cached is None else None
+        if reusable_letter is not None:
+            reuse_metrics = {"calls": 0, "repairs": 0, "input_tokens": 0,
+                             "output_tokens": 0, "inference_seconds": 0.0,
+                             "reused_from_compatible_run": True}
+            checkpoint.metrics["semantic"] = reuse_metrics
+            store.save_artifact(checkpoint, "semantic", reusable_letter, stage_fp)
+            atomic_json(protected / "extraction_results" / f"{record.document_id}.json",
+                        reusable_letter)
+            atomic_json(protected / "source_evidence" / f"{record.document_id}.json", {
+                "document_id": record.document_id,
+                "source_sha256": record.source_sha256,
+                "mentions": [mention.model_dump(mode="json")
+                             for mention in reusable_letter.mentions],
+            })
+            return "saved", record.document_id, reuse_metrics
         started = time.monotonic()
         try:
             if record.document_type == DocumentType.CV:
@@ -566,6 +618,14 @@ def process_stage(config: PipelineConfig, retry_failed: bool = False,
                 if result.extraction_status.value == "model_failed":
                     raise InferenceError("semantic_model_failed")
             raw_responses = model_metrics.pop("_raw_responses", [])
+            candidate_ledger = model_metrics.pop("_candidate_ledger", [])
+            if candidate_ledger:
+                atomic_json(protected / "candidate_ledgers" /
+                            f"{record.document_id}.json", {
+                                "document_id": record.document_id,
+                                "source_sha256": record.source_sha256,
+                                "candidates": candidate_ledger,
+                            })
             if config.model.store_raw_responses:
                 atomic_json(protected / "model_responses" /
                             f"{record.document_id}.semantic.json",

@@ -245,6 +245,16 @@ class PublicationSection(Section):
     items: list[PublicationItem] = Field(default_factory=list)
 
 
+class CandidateCoverage(StrictModel):
+    candidate_count: int = Field(default=0, ge=0)
+    attempted_count: int = Field(default=0, ge=0)
+    accepted_item_count: int = Field(default=0, ge=0)
+    grounded_item_count: int = Field(default=0, ge=0)
+    non_item_count: int = Field(default=0, ge=0)
+    unresolved_count: int = Field(default=0, ge=0)
+    failed_count: int = Field(default=0, ge=0)
+
+
 class CVExtraction(StrictModel):
     schema_version: str = SCHEMA_VERSION
     application_id: str
@@ -256,6 +266,7 @@ class CVExtraction(StrictModel):
     research_methods: list[ExtractedField] = Field(default_factory=list)
     mentions: list[EntityMention] = Field(default_factory=list)
     extraction_flags: list[str] = Field(default_factory=list)
+    candidate_coverage: dict[str, CandidateCoverage] = Field(default_factory=dict)
 
 
 class ProposedRelationship(StrictModel):

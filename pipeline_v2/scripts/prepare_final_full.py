@@ -32,6 +32,7 @@ def main() -> int:
     payload["state_root"] = str(args.state_root)
     payload["namespace"] = "ucr_economics_final_v2_production"
     payload["reuse_canonical_from"] = str(args.previous_run)
+    payload["reuse_semantic_from"] = str(args.previous_run)
     payload["privacy"]["require_human_review"] = False
     args.config.parent.mkdir(parents=True, exist_ok=True)
     args.config.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")

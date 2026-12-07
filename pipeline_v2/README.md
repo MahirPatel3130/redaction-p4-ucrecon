@@ -344,3 +344,32 @@ academic-pipeline-v2 apply-ner-review \
 
 Then rerun candidate export. The review file and protected evidence are never copied into the
 researcher package.
+
+## V2.2 evidence-first CV recovery
+
+V2.2 replaces line-count coverage estimates with a protected candidate ledger. Education,
+employment, and publication candidates have stable source spans, boundary signals, an explicit
+disposition, and section-level coverage counts. Publication batches contain at most eight candidate
+entries by default. A failed batch is isolated: successful sections and batches remain available
+for partial safe release, and only unresolved candidates receive one changed-strategy recovery
+attempt.
+
+The researcher `cv_profiles.jsonl` records `candidate_coverage` for each section. The protected
+loss waterfall can be regenerated without model calls:
+
+```bash
+python scripts/cv_loss_waterfall.py --run-root /protected/research_runs/run_name
+```
+
+New immutable runs may set both `reuse_canonical_from` and `reuse_semantic_from`. Canonical reuse is
+checksum-verified for every document. Semantic reuse is deliberately limited to compatible,
+checksum-verified recommendation-letter artifacts; V2.1 CV semantics are never imported into the
+V2.2 CV subsystem.
+
+On the restricted UCR machine, launch the 40-application V2.2 smoke test with:
+
+```bash
+cd /home/mpate132/redaction-p4-ucrecon
+git pull origin main
+bash pipeline_v2/scripts/run_cv_v22_smoke.sh
+```

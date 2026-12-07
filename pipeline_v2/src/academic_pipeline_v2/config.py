@@ -105,6 +105,7 @@ class PipelineConfig(BaseModel):
     output_root: Path
     state_root: Path
     reuse_canonical_from: Path | None = None
+    reuse_semantic_from: Path | None = None
     namespace: str = "academic-recruitment"
     cpu_workers: int = Field(4, ge=1)
     ocr: OCRConfig = Field(default_factory=OCRConfig)
@@ -123,7 +124,8 @@ class PipelineConfig(BaseModel):
     def resolved(self, config_path: Path) -> "PipelineConfig":
         base = config_path.resolve().parent
         data = self.model_dump()
-        for key in ("output_root", "state_root", "reuse_canonical_from"):
+        for key in ("output_root", "state_root", "reuse_canonical_from",
+                    "reuse_semantic_from"):
             if data.get(key) is None:
                 continue
             path = Path(data[key])
@@ -149,6 +151,7 @@ class PipelineConfig(BaseModel):
         value.pop("output_root", None)
         value.pop("state_root", None)
         value.pop("reuse_canonical_from", None)
+        value.pop("reuse_semantic_from", None)
         return fingerprint(value)
 
 

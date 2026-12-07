@@ -71,6 +71,31 @@ CONTROLLED_VALUES = {
                          "review", "editorial", "other"},
 }
 
+CONTROLLED_ALIASES = {
+    "job_category": {
+        "faculty": "academic_faculty", "professor": "academic_faculty",
+        "assistant_professor": "academic_faculty", "associate_professor": "academic_faculty",
+        "academic": "academic_staff", "staff": "academic_staff",
+        "postdoc": "postdoctoral", "postdoctoral_fellow": "postdoctoral",
+    },
+    "position_type": {
+        "academic_faculty": "faculty", "professor": "faculty",
+        "assistant_professor": "faculty", "associate_professor": "faculty",
+        "administration": "administrative", "postdoc": "postdoctoral",
+        "postdoctoral_fellow": "postdoctoral",
+    },
+    "publication_type": {
+        "article": "journal_article", "journal": "journal_article",
+        "conference": "conference_paper", "chapter": "book_chapter",
+        "workingpaper": "working_paper", "working_papers": "working_paper",
+    },
+    "degree_type": {
+        "bachelor_of_arts": "bachelor", "bachelor_of_science": "bachelor",
+        "master_of_arts": "master", "master_of_science": "master",
+        "doctor_of_philosophy": "phd", "dphil": "phd",
+    },
+}
+
 
 def public_controlled_field(field: Any, kind: str) -> dict[str, Any]:
     """Suppress malformed optional categories without discarding protected evidence."""
@@ -78,6 +103,7 @@ def public_controlled_field(field: Any, kind: str) -> dict[str, Any]:
     result = public_field(field)
     value = original_value
     normalized = normalized_key(str(value)).replace(" ", "_") if value is not None else None
+    normalized = CONTROLLED_ALIASES.get(kind, {}).get(normalized, normalized)
     invalid = bool(value is not None and (
         deterministic_spans(str(value)) or normalized not in CONTROLLED_VALUES[kind]))
     if invalid:
@@ -86,6 +112,8 @@ def public_controlled_field(field: Any, kind: str) -> dict[str, Any]:
         result["validation_flags"] = sorted(set(
             list(result["validation_flags"]) + ["invalid_controlled_value_suppressed"]))
         result["null_reason"] = "invalid_controlled_value"
+    elif normalized is not None:
+        result["value"] = normalized
     return result
 
 
@@ -210,6 +238,10 @@ def public_cv(extraction: CVExtraction, registry: EntityRegistry,
         "research_fields": [public_field(row) for row in extraction.research_fields],
         "research_methods": [public_field(row) for row in extraction.research_methods],
         "extraction_flags": extraction.extraction_flags,
+        "candidate_coverage": {
+            name: coverage.model_dump(mode="json")
+            for name, coverage in extraction.candidate_coverage.items()
+        },
     }
     profile = _sanitize_structured_research_value(profile)
     normalized = {
@@ -421,6 +453,29 @@ def _counts(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
     return dict(sorted(result.items()))
 
 
+_EXTRA_PLACEHOLDER_BRACKETS = re.compile(
+    r"\[\[\[([A-Z][A-Z_]*(?::[^\[\]\r\n]+)?)\]\]\]"
+)
+
+
+def normalize_research_letter_text(value: str) -> str:
+    """Normalize transport characters without rewriting source prose.
+
+    JSON can represent Unicode line separators, but several JSONL consumers
+    interpret them as physical record boundaries. A prior replacement pass can
+    also leave one extra bracket when source prose already wrapped a mention in
+    brackets. Both transformations are deterministic and limited to transport
+    safety or syntactically recognizable placeholders.
+    """
+    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\u2028", "\n").replace("\u2029", "\n").replace("\u0085", "\n")
+    previous = None
+    while previous != text:
+        previous = text
+        text = _EXTRA_PLACEHOLDER_BRACKETS.sub(r"[[\1]]", text)
+    return text
+
+
 def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                     processed: list[dict[str, Any]], registry: EntityRegistry) -> Path:
     target = output_root / "researcher_candidate"
@@ -490,7 +545,8 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                         f"{document.document_id}:recommender", "person", "recommender",
                         document.application_id, document.document_id),
                     "applicant_person_id": row["resolved"]["applicant_id"],
-                    "status": "released", "text": row["deidentified_text"],
+                    "status": "released",
+                    "text": normalize_research_letter_text(row["deidentified_text"]),
                     "extraction_status": row["extraction"].extraction_status.value,
                     "extraction_null_reason": (
                         "model_failed" if row["extraction"].extraction_status.value ==
@@ -634,6 +690,16 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                 name: _counts([profile[name] for profile in profiles], "status")
                 for name in ("education", "employment", "publications")
             },
+            "cv_candidate_coverage": {
+                name: {
+                    key: sum(int(profile.get("candidate_coverage", {}).get(name, {}).get(key, 0))
+                             for profile in profiles)
+                    for key in ("candidate_count", "attempted_count", "accepted_item_count",
+                                "grounded_item_count", "non_item_count", "unresolved_count",
+                                "failed_count")
+                }
+                for name in ("education", "employment", "publications")
+            },
             "null_reason_counts": _counts([
                 {"reason": value}
                 for table in tables.values() for row in table
@@ -668,7 +734,7 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
     return target
 
 
-RESEARCHER_README = """# Academic application research dataset — Pipeline V2.1
+RESEARCHER_README = """# Academic application research dataset — Pipeline V2.2
 
 This candidate package contains de-identified structured CV data and source-preserving
 recommendation-letter text. Direct identifiers, organization names, work titles, source paths,

@@ -16,9 +16,10 @@ from pydantic import ValidationError
 
 from academic_pipeline_v2.audit import build_privacy_audit
 from academic_pipeline_v2.config import ModelConfig, NERConfig, PipelineConfig
+from academic_pipeline_v2.cv_candidates import batch_candidates, generate_cv_candidates
 from academic_pipeline_v2.exporter import (
     _alias_present, _package_leaks, _sanitize_structured_research_value,
-    public_controlled_field, public_field,
+    normalize_research_letter_text, public_controlled_field, public_field,
     validate_candidate_package,
 )
 from academic_pipeline_v2.evaluation import evaluate_run
@@ -42,6 +43,14 @@ from academic_pipeline_v2.semantic import (
     RawField, RawLetter, RawMention, _field, _mentions, _merge_raw_letters,
     _validated_completion, extract_cv,
 )
+
+
+def test_research_letter_transport_normalization_is_narrow() -> None:
+    text = "First\u2028[[[PERSON:person_123]]]\u2029ordinary [brackets]"
+    normalized = normalize_research_letter_text(text)
+    assert normalized == "First\n[[PERSON:person_123]]\nordinary [brackets]"
+    assert "\u2028" not in normalized
+    assert "[[[" not in normalized
 from academic_pipeline_v2.errors import InferenceError
 from academic_pipeline_v2.inference import MockBackend
 from academic_pipeline_v2.util import sha256_file
@@ -143,6 +152,27 @@ def test_canonical_corpus_is_loaded_lazily(tmp_path: Path) -> None:
     first = artifacts.get(documents[0].document_id)
     assert first is not None
     assert first.document_id == documents[0].document_id
+
+
+def test_new_run_reuses_only_compatible_letter_semantics(tmp_path: Path) -> None:
+    original = config_for(tmp_path / "original")
+    process_stage(original)
+    revised = original.model_copy(update={
+        "output_root": tmp_path / "revised_run",
+        "state_root": tmp_path / "revised_state",
+        "reuse_canonical_from": original.output_root,
+        "reuse_semantic_from": original.output_root,
+    })
+    process_stage(revised)
+    _, documents = load_inventory(revised)
+    letters = [row for row in documents if row.document_type == DocumentType.LETTER]
+    assert letters
+    for letter in letters:
+        checkpoint = json.loads((
+            revised.output_root / "protected" / "checkpoints" / letter.document_id /
+            "checkpoint.json").read_text(encoding="utf-8"))
+        assert checkpoint["metrics"]["semantic"]["reused_from_compatible_run"] is True
+        assert checkpoint["metrics"]["semantic"]["calls"] == 0
 
 
 def test_bounded_scheduler_never_queues_the_full_corpus() -> None:
@@ -528,6 +558,65 @@ def test_truncated_cv_uses_bounded_section_contracts() -> None:
     assert metrics["section_fallback_chunk_count"] > 0
     assert metrics["publication_batch_count"] > 0
     assert all(limit <= 8192 for task, limit in backend.tasks if task != "cv")
+
+
+def test_cv_candidate_ledger_segments_dense_publications() -> None:
+    text = "\n".join([
+        "EDUCATION", "Ph.D. Economics, Example University, 2020", "",
+        "APPOINTMENTS", "Assistant Professor, Example University, 2020-present", "",
+        "WORKING PAPERS",
+        "1. First paper title. Working paper, 2023.",
+        "continuation of the first citation",
+        "2. Second paper title. Under review, 2024.",
+    ])
+    candidates = generate_cv_candidates("document_aaaaaaaa", text)
+    assert {row.section for row in candidates} == {"education", "employment", "publications"}
+    publications = [row for row in candidates if row.section == "publications"]
+    assert len(publications) == 2
+    batches = batch_candidates(publications, text, maximum_entries=1,
+                                maximum_characters=12000)
+    assert len(batches) == 2
+    assert all(candidate_ids for _, _, candidate_ids in batches)
+
+
+def test_failed_publication_batch_preserves_successful_cv_sections() -> None:
+    text = "\n".join([
+        "[[PAGE:1]]", "EDUCATION",
+        "EDUCATION|Example University|PhD|Economics|2017|2022",
+        "PUBLICATIONS",
+        *[f"PUBLICATION|Paper {index}|journal_article|2024|Example Journal|Applicant Alice"
+          for index in range(10)],
+    ])
+    document = privacy_document(text)
+    document.document_type = DocumentType.CV
+
+    class PartiallyFailingBackend:
+        def __init__(self):
+            self.mock = MockBackend()
+
+        def complete(self, task, prompt, schema, max_tokens):
+            source = prompt.rsplit("SOURCE_TEXT:\n", 1)[-1]
+            if task == "cv_publications" and "Paper 8" in source:
+                raise InferenceError("synthetic_batch_failure")
+            full = self.mock._cv(source)
+            if task == "cv_education":
+                payload = {"section": full["sections"]["education"], "mentions": []}
+            elif task == "cv_employment":
+                payload = {"section": full["sections"]["employment"], "mentions": []}
+            elif task == "cv_publications":
+                payload = {"section": full["sections"]["publications"], "mentions": []}
+            else:
+                payload = {"research_fields": [], "research_methods": [], "mentions": []}
+            return ModelResponse(payload=payload, latency_seconds=0.01)
+
+        def close(self):
+            return None
+
+    result, metrics = extract_cv(document, PartiallyFailingBackend(), 16384, 0, 32768)
+    assert result.education.items
+    assert len(result.publications.items) == 8
+    assert result.candidate_coverage["publications"].failed_count == 2
+    assert metrics["failed_chunk_count"] == 1
 
 
 def test_oversized_cv_is_skipped_before_model_inference() -> None:
