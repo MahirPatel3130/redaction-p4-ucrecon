@@ -22,7 +22,7 @@ import yaml
 
 path = Path(sys.argv[1])
 payload = yaml.safe_load(path.read_text(encoding="utf-8"))
-payload["model"]["max_inflight"] = 2
+payload["model"]["max_inflight"] = 4
 path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
 print("Privacy-ready max_inflight:", payload["model"]["max_inflight"])
 PY
