@@ -426,7 +426,7 @@ def _semantic_fingerprint(config: PipelineConfig, canonical: CanonicalDocument) 
 def _privacy_fingerprint(config: PipelineConfig, semantic_fp: str,
                          resolved: dict[str, Any]) -> str:
     policy = yaml.safe_load(config.privacy.policy_path.read_text(encoding="utf-8"))
-    return stage_fingerprint("privacy_v4_conservative_ambiguity_1", semantic_fp, config.model.model,
+    return stage_fingerprint("privacy_v5_retain_journals_1", semantic_fp, config.model.model,
                              fingerprint(policy), config.ner.model_dump(mode="json"),
                              resolved.get("mention_map", {}))
 
@@ -1089,7 +1089,10 @@ def export_candidate_stage(config: PipelineConfig) -> Path:
     applications, processed = load_processed(config)
     registry = EntityRegistry(config.state_root / "registry.sqlite")
     try:
-        package = build_candidate(config.output_root, applications, processed, registry)
+        package = build_candidate(
+            config.output_root, applications, processed, registry,
+            application_metadata_csv=config.application_metadata_csv,
+        )
         sample = select_review_sample(processed, config.privacy.review_fraction,
                                       config.privacy.review_minimum)
         review_path = config.output_root / "protected" / "review" / "sample.csv"

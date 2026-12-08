@@ -19,6 +19,7 @@ from academic_pipeline_v2.config import ModelConfig, NERConfig, PipelineConfig
 from academic_pipeline_v2.cv_candidates import batch_candidates, generate_cv_candidates
 from academic_pipeline_v2.exporter import (
     _alias_present, _package_leaks, _sanitize_structured_research_value,
+    application_id_crosswalk,
     normalize_research_letter_text, public_controlled_field, public_field,
     valid_placeholder_syntax, validate_candidate_package,
 )
@@ -27,11 +28,13 @@ from academic_pipeline_v2.extraction import extract_canonical
 from academic_pipeline_v2.inventory import build_inventory
 from academic_pipeline_v2.models import DocumentRecord, DocumentType
 from academic_pipeline_v2.models import (
-    CanonicalDocument, CanonicalPage, ExtractedField, ModelResponse, PrivacyFinding,
-    PrivacyResult, ValueStatus,
+    CanonicalDocument, CanonicalPage, EntityMention, EvidenceSpan, ExtractedField,
+    ModelResponse, PrivacyFinding, PrivacyResult, ValueStatus,
 )
 from academic_pipeline_v2.ner import NERSpan
-from academic_pipeline_v2.privacy import RawCandidateReview, _scan, validate_privacy
+from academic_pipeline_v2.privacy import (
+    RawCandidateReview, _scan, apply_replacements, retained_journal_name, validate_privacy,
+)
 from academic_pipeline_v2.pipeline import (
     _bounded_results, _load_canonicals, apply_ner_review_stage, export_candidate_stage,
     extract_stage, finalize_review_stage, inventory_stage, load_inventory, process_stage, release_stage,
@@ -306,6 +309,60 @@ def test_release_ledger_plural_id_fields_are_schema_validated(tmp_path: Path) ->
         encoding="utf-8",
     )
     assert _package_leaks(package, []) == ["invalid_opaque_join_id"]
+
+
+def test_application_id_crosswalk_maps_inventory_without_exporting_paths(tmp_path: Path) -> None:
+    metadata = tmp_path / "applications.csv"
+    metadata.write_text(
+        "Application ID,JPF#\n62494,JPF01795\n62792,JPF01795\n",
+        encoding="utf-8",
+    )
+    rows = application_id_crosswalk([
+        {"application_id": "application_aaaaaaaaaaaaaaaa",
+         "source_application_path": "application_62494"},
+        {"application_id": "application_bbbbbbbbbbbbbbbb",
+         "source_application_path": "nested/application_62792"},
+    ], metadata)
+    assert [row["application_data_id"] for row in rows] == ["62494", "62792"]
+    assert all(row["mapping_status"] == "matched" for row in rows)
+    assert all("source" not in key for row in rows for key in row)
+
+
+def test_recommendation_letter_retains_journal_names() -> None:
+    text = "The article appeared in the American Economic Review."
+    start = text.index("American Economic Review")
+    end = start + len("American Economic Review")
+    document = CanonicalDocument(
+        application_id="application_aaaaaaaaaaaaaaaa",
+        document_id="document_aaaaaaaaaaaaaaaa",
+        document_type=DocumentType.LETTER,
+        source_sha256="0" * 64,
+        source_reference="protected",
+        text=text,
+        pages=[CanonicalPage(
+            page=1, text=text, document_start=0, document_end=len(text),
+            extraction_method="native", extraction_status=ValueStatus.FOUND,
+        )],
+        extraction_status=ValueStatus.FOUND,
+    )
+    mention = EntityMention(
+        mention_id="mention_aaaaaaaaaaaaaaaa",
+        identifier_type="organization",
+        person_role="unknown",
+        text="American Economic Review",
+        detector="model",
+        evidence=EvidenceSpan(
+            page=1, start=start, end=end, text_sha256="1" * 64,
+            extraction_method="native",
+        ),
+        grounded=True,
+        local_entity_id="local_aaaaaaaaaaaaaaaa",
+        model_confidence=0.95,
+    )
+    output, redactions = apply_replacements(document, [mention])
+    assert retained_journal_name(mention.text)
+    assert output == text
+    assert redactions == []
 
 
 def test_jsonl_validator_preserves_unicode_line_separator_inside_text(tmp_path: Path) -> None:

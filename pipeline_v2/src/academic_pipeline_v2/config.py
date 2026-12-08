@@ -106,6 +106,7 @@ class PipelineConfig(BaseModel):
     state_root: Path
     reuse_canonical_from: Path | None = None
     reuse_semantic_from: Path | None = None
+    application_metadata_csv: Path | None = None
     namespace: str = "academic-recruitment"
     cpu_workers: int = Field(4, ge=1)
     ocr: OCRConfig = Field(default_factory=OCRConfig)
@@ -125,7 +126,7 @@ class PipelineConfig(BaseModel):
         base = config_path.resolve().parent
         data = self.model_dump()
         for key in ("output_root", "state_root", "reuse_canonical_from",
-                    "reuse_semantic_from"):
+                    "reuse_semantic_from", "application_metadata_csv"):
             if data.get(key) is None:
                 continue
             path = Path(data[key])
@@ -152,6 +153,9 @@ class PipelineConfig(BaseModel):
         value.pop("state_root", None)
         value.pop("reuse_canonical_from", None)
         value.pop("reuse_semantic_from", None)
+        # Research metadata affects only the export crosswalk. It must never
+        # invalidate canonical, semantic, identity, or privacy checkpoints.
+        value.pop("application_metadata_csv", None)
         return fingerprint(value)
 
 

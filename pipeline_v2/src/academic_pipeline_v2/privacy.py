@@ -45,6 +45,19 @@ PRIORITY = {
 }
 
 PLACEHOLDER_PATTERN = re.compile(r"\[\[[^\]]+\]\]")
+JOURNAL_NAME_PATTERN = re.compile(
+    r"(?i)\b(?:journal|review|quarterly|proceedings|transactions|annals|bulletin|letters)\b"
+)
+JOURNAL_EXACT_NAMES = {"econometrica", "science", "nature", "pnas"}
+
+
+def retained_journal_name(value: str) -> bool:
+    """Return true only for recognizable publication venues retained by policy."""
+    normalized = " ".join(value.strip().split())
+    if not normalized or deterministic_spans(normalized):
+        return False
+    return (normalized.casefold() in JOURNAL_EXACT_NAMES
+            or bool(JOURNAL_NAME_PATTERN.search(normalized)))
 
 
 @dataclass(frozen=True)
@@ -112,7 +125,14 @@ def _non_overlapping(mentions: list[EntityMention]) -> list[EntityMention]:
 
 def apply_replacements(document: CanonicalDocument, mentions: list[EntityMention]) -> tuple[
         str, list[dict[str, Any]]]:
-    accepted = _non_overlapping([row for row in mentions if row.grounded])
+    accepted = _non_overlapping([
+        row for row in mentions
+        if row.grounded and not (
+            document.document_type.value == "recommendation_letter"
+            and row.identifier_type in {"organization", "work_title"}
+            and retained_journal_name(row.text)
+        )
+    ])
     text = document.text
     rows: list[dict[str, Any]] = []
     for mention in sorted(accepted, key=lambda row: row.evidence.start, reverse=True):
@@ -288,6 +308,11 @@ def _classify_ner_candidates(document: CanonicalDocument, text: str, rows: list[
     candidates: list[dict[str, Any]] = []
     row_by_id: dict[str, NERSpan] = {}
     for row in _valid_ner_spans(text, rows):
+        if (document.document_type.value == "recommendation_letter"
+                and row.identifier_type in {"organization", "work_title"}
+                and retained_journal_name(row.text)):
+            metrics["preserved"] += 1
+            continue
         if row.identifier_type in {"person_name", "organization", "work_title"}:
             if row.identifier_type in approved:
                 accepted.append(RepairSpan(

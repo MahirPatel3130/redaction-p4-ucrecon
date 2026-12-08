@@ -497,8 +497,45 @@ def valid_placeholder_syntax(text: str) -> bool:
     return True
 
 
+def application_id_crosswalk(
+        applications: list[dict[str, Any]], metadata_csv: Path) -> list[dict[str, str]]:
+    """Join opaque application IDs to the de-identified source Application ID.
+
+    The source directory name is protected inventory metadata and is used only
+    to derive the five-digit join value. Paths and filenames are never exported.
+    """
+    with metadata_csv.open(encoding="utf-8-sig", newline="") as handle:
+        metadata_rows = list(csv.DictReader(handle))
+    external_ids = {
+        str(row.get("Application ID") or "").strip()
+        for row in metadata_rows
+        if str(row.get("Application ID") or "").strip()
+    }
+    rows: list[dict[str, str]] = []
+    seen_external: set[str] = set()
+    for application in applications:
+        source_key = Path(str(application.get("source_application_path") or "")).name
+        match = re.search(r"(?i)(?:^|[_-])(\d{5})$", source_key)
+        external_id = match.group(1) if match else ""
+        if external_id and external_id in external_ids and external_id not in seen_external:
+            status = "matched"
+            seen_external.add(external_id)
+        elif external_id in seen_external:
+            status = "duplicate_external_application_id"
+        else:
+            status = "unmatched"
+            external_id = ""
+        rows.append({
+            "application_id": str(application["application_id"]),
+            "application_data_id": external_id,
+            "mapping_status": status,
+        })
+    return sorted(rows, key=lambda row: row["application_id"])
+
+
 def build_candidate(output_root: Path, applications: list[dict[str, Any]],
-                    processed: list[dict[str, Any]], registry: EntityRegistry) -> Path:
+                    processed: list[dict[str, Any]], registry: EntityRegistry,
+                    application_metadata_csv: Path | None = None) -> Path:
     target = output_root / "researcher_candidate"
     released_ids: set[str] = set()
     protected_redactions = [redaction for row in processed
@@ -607,6 +644,11 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                    "discovered_cv_count", "distinct_cv_count", "recommendation_letter_count",
                    "other_document_count", "primary_cv_document_id", "inventory_status"],
                   public_apps)
+        if application_metadata_csv is not None:
+            crosswalk = application_id_crosswalk(applications, application_metadata_csv)
+            write_csv(root / "application_id_crosswalk.csv",
+                      ["application_id", "application_data_id", "mapping_status"],
+                      crosswalk)
         write_jsonl(root / "documents.jsonl", documents)
         write_jsonl(root / "cv_profiles.jsonl", profiles)
         write_jsonl(root / "recommendation_letters.jsonl", letters)
@@ -698,6 +740,8 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                 "Model confidence is preserved exactly; deterministic and derived values identify their source.",
                 "Every null semantic value has a status and null reason.",
                 "All distinct CV versions are retained; is_primary_cv selects one quality-ranked version per application.",
+                "When configured, application_id_crosswalk.csv maps the opaque application_id to the de-identified Application ID supplied in application metadata.",
+                "Recognizable journal and periodical venue names are retained in recommendation narrative; people, institutions, contacts, and publication titles remain de-identified.",
                 "Duplicate and other documents remain in coverage metadata without semantic content.",
                 "Withheld documents contain no research content.",
             ],
@@ -804,10 +848,13 @@ RESEARCHER_README = """# Academic application research dataset — Pipeline V2.2
 This candidate package contains de-identified structured CV data and source-preserving
 recommendation-letter text. Direct identifiers, organization names, work titles, source paths,
 filenames, evidence geometry, and protected mappings are excluded. Stable opaque IDs are join
-keys and remain controlled linkable data.
+keys and remain controlled linkable data. Recognizable journal and periodical venue names are
+retained as research content; people, institutions, contacts, and publication titles are not.
 
 Start with `quality_summary.json`, `documents.jsonl`, and `data_dictionary.json`. `applications.csv`
 reports arbitrary discovered CV/letter counts and the selected primary CV. Use
+`application_id_crosswalk.csv`, when present, to join the opaque `application_id` to the
+de-identified `Application ID` supplied with application metadata. Use
 `cv_profiles.jsonl` for complete nested CV records, normalized education/employment/publication
 CSV tables for analysis, and `recommendation_letters.jsonl` for de-identified narrative text.
 All distinct CV versions are retained; filter `is_primary_cv=true` for one CV per application.
