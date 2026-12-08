@@ -43,7 +43,9 @@ from academic_pipeline_v2.checkpoints import CheckpointStore
 from academic_pipeline_v2.registry import EntityRegistry
 from academic_pipeline_v2.inference import VLLMBackend
 from academic_pipeline_v2.semantic import (
-    RawField, RawLetter, RawMention, _field, _mentions, _merge_raw_letters,
+    RawEducationSection, RawEmploymentSection, RawField, RawLetter, RawMention,
+    RawPublicationSection, RawSections, RawCV, _field, _mentions, _merge_raw_cv,
+    _merge_raw_letters,
     _validated_completion, extract_cv,
 )
 
@@ -689,6 +691,49 @@ def test_failed_publication_batch_preserves_successful_cv_sections() -> None:
     assert len(result.publications.items) == 8
     assert result.candidate_coverage["publications"].failed_count == 2
     assert metrics["failed_chunk_count"] == 1
+
+
+def test_cv_merge_does_not_pair_model_failed_with_found_confidence() -> None:
+    found_empty = RawCV(
+        sections=RawSections(
+            education=RawEducationSection(status="found", model_confidence=0.94, items=[]),
+            employment=RawEmploymentSection(status="not_found", model_confidence=0.97,
+                                              items=[]),
+            publications=RawPublicationSection(status="not_found", model_confidence=0.97,
+                                                items=[]),
+        )
+    )
+    failed_empty = RawCV(
+        sections=RawSections(
+            education=RawEducationSection(status="model_failed", model_confidence=None,
+                                           items=[]),
+            employment=RawEmploymentSection(status="not_found", model_confidence=0.97,
+                                              items=[]),
+            publications=RawPublicationSection(status="not_found", model_confidence=0.97,
+                                                items=[]),
+        )
+    )
+    merged = _merge_raw_cv([found_empty, failed_empty])
+    assert merged.sections.education.status == "model_failed"
+    assert merged.sections.education.model_confidence is None
+
+
+def test_field_grounding_recovers_punctuation_only_difference_inside_bounds() -> None:
+    text = "EDUCATION\nPh.D. in Economics, Example University\n"
+    document = CanonicalDocument(
+        application_id="application_aaaaaaaa", document_id="document_aaaaaaaa",
+        document_type=DocumentType.CV, source_sha256="a" * 64,
+        source_reference="protected", text=text,
+        pages=[CanonicalPage(page=1, text=text, document_start=0, document_end=len(text),
+                             extraction_method="native", extraction_status=ValueStatus.FOUND)],
+        extraction_status=ValueStatus.FOUND,
+    )
+    raw = RawField(value="PhD in Economics", status="found", model_confidence=0.93,
+                   start=10, end=26)
+    field = _field(document, raw, bounds=(10, len(text)))
+    assert field.status == ValueStatus.FOUND
+    assert field.evidence
+    assert "offset_recovered_by_bounded_normalized_match" in field.validation_flags
 
 
 def test_invalid_education_sibling_is_rejected_without_losing_valid_item() -> None:

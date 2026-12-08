@@ -373,6 +373,12 @@ loss waterfall can be regenerated without model calls:
 python scripts/cv_loss_waterfall.py --run-root /protected/research_runs/run_name
 ```
 
+For the final CV-focused delivery on the restricted UCR host, upload the de-identified
+application metadata CSV to `/home/mpate132/protected_metadata/deidentified_application_data.csv`
+and run `bash scripts/run_cv_final_delivery.sh`. The launcher reuses canonical text and letter
+semantics, reruns CV semantics and privacy, writes `application_id_crosswalk.csv`, retries
+incomplete CV checkpoints once, and never enters an automatic restart loop.
+
 New immutable runs may set both `reuse_canonical_from` and `reuse_semantic_from`. Canonical reuse is
 checksum-verified for every document. Semantic reuse is deliberately limited to compatible,
 checksum-verified recommendation-letter artifacts; V2.1 CV semantics are never imported into the

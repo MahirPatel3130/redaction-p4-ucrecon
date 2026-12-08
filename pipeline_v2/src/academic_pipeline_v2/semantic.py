@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Literal
 
@@ -323,10 +324,28 @@ def _merge_raw_cv(chunks: list[RawCV]) -> RawCV:
                 items.append(item)
         found = next((source for source in sources if source.status == "found"), None)
         failed = next((source for source in sources if source.status == "model_failed"), None)
+        # Select confidence from the status that we actually emit.  Previously an
+        # empty found chunk followed by a failed chunk produced model_failed with
+        # the found chunk's non-null confidence, violating the section contract and
+        # discarding the entire CV during consolidation.
+        if items:
+            merged_status = "found"
+            confidence_source = found or next(
+                (source for source in sources if source.model_confidence is not None), None)
+            merged_confidence = (confidence_source.model_confidence
+                                 if confidence_source is not None
+                                 else items[0].model_confidence)
+        elif failed:
+            merged_status = "model_failed"
+            merged_confidence = None
+        else:
+            merged_status = "not_found"
+            confidence_source = found or (sources[0] if sources else None)
+            merged_confidence = (confidence_source.model_confidence
+                                 if confidence_source is not None else None)
         sections[name] = classes[name](
-            status="found" if items else ("model_failed" if failed else "not_found"),
-            model_confidence=(found or failed or (sources[0] if sources else None)).model_confidence
-            if sources else None,
+            status=merged_status,
+            model_confidence=merged_confidence,
             not_found_reason=None if items else f"No {name} items found across chunks",
             items=items,
         )
@@ -392,8 +411,10 @@ def _section_prompt(section: str, text: str,
         )
     prompt = (
         f"TASK=cv_{section}_extraction\n"
-        f"Extract only {section} data and identifying mentions supported by this CV text. "
+        f"Extract only {section} data supported by this CV text. "
         f"{controlled}{candidate_instruction} "
+        "Keep mentions empty in section extraction; identifying mentions are handled by a "
+        "separate document pass. Prefer complete candidate items over mention records. "
         "Use exact offsets relative to SOURCE_TEXT. Return a compact, complete object matching "
         "the supplied schema; do not return other CV sections.\n"
     )
@@ -573,6 +594,50 @@ def _exact_positions(text: str, expected: str, lower: int = 0,
     return result
 
 
+def _normalized_position(text: str, expected: str, lower: int,
+                         upper: int) -> tuple[int, int] | None:
+    """Find one punctuation/spacing-insensitive value inside immutable bounds.
+
+    The returned offsets always reference the original canonical text.  This is
+    deliberately narrower than fuzzy matching: characters must agree after NFKC,
+    case folding, and collapsing non-alphanumeric runs, and the match must be unique.
+    """
+    def normalized(value: str) -> tuple[str, list[int]]:
+        output: list[str] = []
+        positions: list[int] = []
+        pending_separator: int | None = None
+        for index, character in enumerate(value):
+            folded = unicodedata.normalize("NFKC", character).casefold()
+            for token in folded:
+                if token.isalnum():
+                    if pending_separator is not None and output and output[-1] != " ":
+                        output.append(" ")
+                        positions.append(pending_separator)
+                    pending_separator = None
+                    output.append(token)
+                    positions.append(index)
+                elif output and (token.isspace() or token in "-/:,;–—"):
+                    pending_separator = index
+        return "".join(output).strip(), positions
+
+    if not (0 <= lower < upper <= len(text)):
+        return None
+    haystack, mapping = normalized(text[lower:upper])
+    needle, _ = normalized(expected)
+    if not needle or len(needle) < 2:
+        return None
+    matches = [match.start() for match in re.finditer(re.escape(needle), haystack)]
+    if len(matches) != 1:
+        return None
+    start_index = matches[0]
+    end_index = start_index + len(needle) - 1
+    if start_index >= len(mapping) or end_index >= len(mapping):
+        return None
+    start = lower + mapping[start_index]
+    end = lower + mapping[end_index] + 1
+    return start, end
+
+
 def _evidence(document: CanonicalDocument, start: int | None, end: int | None,
               expected: str | None = None,
               bounds: tuple[int | None, int | None] | None = None) -> tuple[
@@ -598,12 +663,20 @@ def _evidence(document: CanonicalDocument, start: int | None, end: int | None,
                 flags.append("offset_recovered_by_bounded_exact_match" if valid_bounds
                              else "offset_recovered_by_unique_exact_match")
             else:
-                return [], ["ungrounded_value"]
+                normalized_match = (_normalized_position(document.text, expected, lower, upper)
+                                    if valid_bounds else None)
+                if normalized_match is None:
+                    return [], ["ungrounded_value"]
+                start, end = normalized_match
+                flags.append("offset_recovered_by_bounded_normalized_match")
         else:
             return [], ["missing_evidence"]
     source = document.text[start:end]
     if expected and source.casefold() != expected.casefold():
-        return [], ["evidence_text_mismatch"]
+        # The mismatch is acceptable only when it was recovered by the explicit
+        # bounded normalized path above; otherwise retain the strict exact policy.
+        if "offset_recovered_by_bounded_normalized_match" not in flags:
+            return [], ["evidence_text_mismatch"]
     page = page_for_offset(document, start, end)
     if page is None:
         return [], ["evidence_crosses_page_boundary"]
@@ -1064,8 +1137,22 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
             LOG.warning("CV batch failed document_id=%s sections=%s candidate_count=%d code=%s",
                         document.document_id, ",".join(sorted(selected)), len(candidate_ids), code)
             continue
-        successful_chunks += 1
-        raw = shifted if raw is None else _merge_raw_cv([raw, shifted])
+        try:
+            raw = shifted if raw is None else _merge_raw_cv([raw, shifted])
+            successful_chunks += 1
+        except ValidationError:
+            # A malformed status/confidence combination in one batch must not
+            # invalidate already completed sections or sibling batches.
+            failure_codes.append("cv_batch_consolidation_validation_failed")
+            failed_candidate_ids.update(candidate_ids)
+            for candidate_id in candidate_ids:
+                candidate_records[candidate_id]["disposition"] = "interpretation_failure"
+                candidate_records[candidate_id]["failure_code"] = \
+                    "cv_batch_consolidation_validation_failed"
+            LOG.warning("CV batch consolidation rejected document_id=%s sections=%s "
+                        "candidate_count=%d code=%s", document.document_id,
+                        ",".join(sorted(selected)), len(candidate_ids),
+                        "cv_batch_consolidation_validation_failed")
         del shifted, chunk
     if raw is None:
         raise InferenceError(failure_codes[0] if failure_codes else "semantic_document_empty")
@@ -1096,9 +1183,17 @@ def extract_cv(document: CanonicalDocument, backend: InferenceBackend,
                 code = str(exc) if isinstance(exc, InferenceError) else type(exc).__name__
                 failure_codes.append(code)
                 continue
-            repair_raw = repaired_chunk if repair_raw is None else _merge_raw_cv(
-                [repair_raw, repaired_chunk])
-        candidate_raw = _merge_raw_cv([raw, repair_raw]) if repair_raw else raw
+            try:
+                repair_raw = repaired_chunk if repair_raw is None else _merge_raw_cv(
+                    [repair_raw, repaired_chunk])
+            except ValidationError:
+                failure_codes.append("cv_repair_batch_consolidation_validation_failed")
+                continue
+        try:
+            candidate_raw = _merge_raw_cv([raw, repair_raw]) if repair_raw else raw
+        except ValidationError:
+            failure_codes.append("cv_repair_consolidation_validation_failed")
+            candidate_raw = raw
         candidate = _parse_cv(document, candidate_raw, inventory, candidate_by_id)
         candidate, repair_rejections = _evidence_supported_items(candidate)
         rejected_items.extend(repair_rejections)

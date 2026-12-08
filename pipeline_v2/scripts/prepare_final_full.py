@@ -17,6 +17,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--run-root", type=Path, required=True)
     parser.add_argument("--state-root", type=Path, required=True)
+    parser.add_argument("--application-metadata-csv", type=Path)
     args = parser.parse_args()
 
     roots = sorted(
@@ -33,6 +34,10 @@ def main() -> int:
     payload["namespace"] = "ucr_economics_final_v2_production"
     payload["reuse_canonical_from"] = str(args.previous_run)
     payload["reuse_semantic_from"] = str(args.previous_run)
+    payload["application_metadata_csv"] = (
+        str(args.application_metadata_csv.resolve())
+        if args.application_metadata_csv else None
+    )
     payload["privacy"]["require_human_review"] = False
     args.config.parent.mkdir(parents=True, exist_ok=True)
     args.config.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
