@@ -9,10 +9,10 @@ DATA=/home/mpate132/protected_ucr_full_20261110/ucr_production
 PREVIOUS_RUN=/home/mpate132/research_runs_v2/economics_final_full_001
 TEMPLATE=/home/mpate132/v2_config/economics_final_full_001.yaml
 SMOKE_INPUT=/home/mpate132/v2_smoke_cv_v22_001_inputs
-SMOKE_CONFIG=/home/mpate132/v2_config/economics_cv_v22_smoke_001.yaml
-SMOKE_RUN=/home/mpate132/research_runs_v2/economics_cv_v22_smoke_001
-SMOKE_STATE=/home/mpate132/research_state_v2_cv_v22_smoke_001
-UNIT=economics-cv-v22-smoke-001
+SMOKE_CONFIG=/home/mpate132/v2_config/economics_cv_v22_smoke_002.yaml
+SMOKE_RUN=/home/mpate132/research_runs_v2/economics_cv_v22_smoke_002
+SMOKE_STATE=/home/mpate132/research_state_v2_cv_v22_smoke_002
+UNIT=economics-cv-v22-smoke-002
 
 CONDA_BASE=$(conda info --base)
 source "${CONDA_BASE}/etc/profile.d/conda.sh"
