@@ -21,6 +21,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--run-root", type=Path, required=True)
     parser.add_argument("--state-root", type=Path, required=True)
+    parser.add_argument("--application-metadata-csv", type=Path)
     parser.add_argument("--count", type=int, default=40)
     return parser.parse_args()
 
@@ -100,6 +101,10 @@ def main() -> int:
     config["namespace"] = namespace
     config["reuse_canonical_from"] = str(args.previous_run)
     config["reuse_semantic_from"] = str(args.previous_run)
+    config["application_metadata_csv"] = (
+        str(args.application_metadata_csv.resolve())
+        if args.application_metadata_csv else None
+    )
     config["privacy"]["require_human_review"] = False
     args.config.parent.mkdir(parents=True, exist_ok=True)
     args.config.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
