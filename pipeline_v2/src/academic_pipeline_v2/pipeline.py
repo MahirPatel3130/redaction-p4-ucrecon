@@ -405,7 +405,7 @@ def classify_stage(config: PipelineConfig, backend: Any | None = None) -> tuple[
 
 
 def _semantic_fingerprint(config: PipelineConfig, canonical: CanonicalDocument) -> str:
-    stage_name = ("semantic_cv_v5_candidate_ledger_1"
+    stage_name = ("semantic_cv_v6_candidate_contract_1"
                   if canonical.document_type == DocumentType.CV
                   else "semantic_v4_section_batches_1")
     return stage_fingerprint(stage_name, PROMPT_VERSION, config.model.model,

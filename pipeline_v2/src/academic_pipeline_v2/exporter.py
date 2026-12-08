@@ -16,7 +16,7 @@ from .models import CVExtraction, DocumentType
 from .registry import EntityRegistry
 from .util import (
     atomic_json, atomic_write, ensure_private_tree, normalized_key, sha256_file, stable_id,
-    write_csv, write_jsonl,
+    read_json, write_csv, write_jsonl,
 )
 
 
@@ -453,34 +453,46 @@ def _counts(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
     return dict(sorted(result.items()))
 
 
-_EXTRA_PLACEHOLDER_BRACKETS = re.compile(
-    r"\[\[\[([A-Z][A-Z_]*(?::[^\[\]\r\n]+)?)\]\]\]"
-)
-
-
 def normalize_research_letter_text(value: str) -> str:
     """Normalize transport characters without rewriting source prose.
 
     JSON can represent Unicode line separators, but several JSONL consumers
     interpret them as physical record boundaries. A prior replacement pass can
-    also leave one extra bracket when source prose already wrapped a mention in
-    brackets. Both transformations are deterministic and limited to transport
-    safety or syntactically recognizable placeholders.
+    This transformation is limited to transport safety. Placeholder syntax is
+    parsed separately and malformed delimiters are never silently repaired.
     """
     text = value.replace("\r\n", "\n").replace("\r", "\n")
     text = text.replace("\u2028", "\n").replace("\u2029", "\n").replace("\u0085", "\n")
-    previous = None
-    while previous != text:
-        previous = text
-        text = _EXTRA_PLACEHOLDER_BRACKETS.sub(r"[[\1]]", text)
     return text
+
+
+_PLACEHOLDER = re.compile(r"\[\[[A-Z][A-Z_]*(?::[A-Za-z0-9_-]+)?\]\]")
+
+
+def valid_placeholder_syntax(text: str) -> bool:
+    """Parse every placeholder delimiter; ordinary single brackets are prose."""
+    if "[[[" in text or "]]]" in text:
+        return False
+    consumed = [False] * len(text)
+    for match in _PLACEHOLDER.finditer(text):
+        for index in range(match.start(), match.end()):
+            consumed[index] = True
+    for token in ("[[", "]]" ):
+        start = 0
+        while True:
+            position = text.find(token, start)
+            if position < 0:
+                break
+            if not all(consumed[position:position + len(token)]):
+                return False
+            start = position + len(token)
+    return True
 
 
 def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                     processed: list[dict[str, Any]], registry: EntityRegistry) -> Path:
     target = output_root / "researcher_candidate"
-    released_ids = {row["document"].document_id for row in processed
-                    if row["privacy"].release_status == "validated_candidate"}
+    released_ids: set[str] = set()
     protected_redactions = [redaction for row in processed
                             for redaction in row.get("redactions", [])]
 
@@ -495,6 +507,16 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
             document = row["document"]
             privacy = row["privacy"]
             released = privacy.release_status == "validated_candidate"
+            final_status = privacy.release_status
+            final_failure_code = row.get("failure_code")
+            normalized_letter_text = None
+            if released and document.document_type == DocumentType.LETTER:
+                normalized_letter_text = normalize_research_letter_text(
+                    row["deidentified_text"])
+                if not valid_placeholder_syntax(normalized_letter_text):
+                    released = False
+                    final_status = "withheld"
+                    final_failure_code = "malformed_placeholder_syntax"
             documents.append({
                 "schema_version": SCHEMA_VERSION, "application_id": document.application_id,
                 "document_id": document.document_id, "document_type": document.document_type.value,
@@ -512,20 +534,20 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                 "canonical_status": ("completed" if row.get("page_count", 0) else
                                      "not_available"),
                 "semantic_status": row.get("extraction_status", "not_started"),
-                "privacy_status": privacy.release_status,
-                "release_status": privacy.release_status,
-                "failure_code": row.get("failure_code"),
-                "exclusion_reason": (row.get("failure_code") if not released else None),
+                "privacy_status": final_status,
+                "release_status": final_status,
+                "failure_code": final_failure_code,
+                "exclusion_reason": (final_failure_code if not released else None),
             })
             quality.append({
                 "application_id": document.application_id, "document_id": document.document_id,
                 "document_type": document.document_type.value,
                 "processing_status": row.get("processing_status", "completed"),
                 "extraction_status": row.get("extraction_status", "completed"),
-                "privacy_status": privacy.release_status,
-                "release_status": privacy.release_status,
+                "privacy_status": final_status,
+                "release_status": final_status,
                 "repair_count": privacy.repair_attempts,
-                "failure_code": row.get("failure_code"),
+                "failure_code": final_failure_code,
                 "validation_flags": privacy.reason_codes,
             })
             if not released:
@@ -546,7 +568,7 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                         document.application_id, document.document_id),
                     "applicant_person_id": row["resolved"]["applicant_id"],
                     "status": "released",
-                    "text": normalize_research_letter_text(row["deidentified_text"]),
+                    "text": normalized_letter_text,
                     "extraction_status": row["extraction"].extraction_status.value,
                     "extraction_null_reason": (
                         "model_failed" if row["extraction"].extraction_status.value ==
@@ -558,6 +580,9 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                     "privacy_confidence_source": (
                         "model" if privacy.model_qa_confidence is not None else "deterministic"),
                 })
+        released_ids.update(
+            row["document_id"] for row in documents
+            if row["release_status"] == "validated_candidate")
         public_apps = [{
             "application_id": row["application_id"], "status": row["status"],
             "inventory_flags": row["inventory_flags"],
@@ -670,17 +695,29 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
             ],
         }
         atomic_json(root / "data_dictionary.json", dictionary, 0o644)
+        release_ledger = {
+            "schema_version": SCHEMA_VERSION,
+            "document_ids": {
+                status: sorted(row["document_id"] for row in documents
+                               if row["release_status"] == status)
+                for status in ("validated_candidate", "review_required", "withheld")
+            },
+            "excluded_document_ids": sorted(
+                row["document_id"] for row in documents
+                if row["processing_status"] == "excluded"),
+        }
+        atomic_json(root / "release_ledger.json", release_ledger, 0o644)
         summary = {
             "schema_version": SCHEMA_VERSION,
             "document_count": len(documents),
             "released_document_count": len(released_ids),
             "review_required_document_count": sum(
-                row["privacy"].release_status == "review_required" for row in processed),
+                row["release_status"] == "review_required" for row in documents),
             "withheld_document_count": sum(
-                row["privacy"].release_status == "withheld"
-                and row.get("processing_status") != "excluded" for row in processed),
+                row["release_status"] == "withheld"
+                and row["processing_status"] != "excluded" for row in documents),
             "excluded_document_count": sum(
-                row.get("processing_status") == "excluded" for row in processed),
+                row["processing_status"] == "excluded" for row in documents),
             "relationship_count": len(relationships),
             "excluded_dangling_relationship_count": excluded_relationship_count,
             "classification_counts": _counts(documents, "document_type"),
@@ -694,7 +731,9 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
                 name: {
                     key: sum(int(profile.get("candidate_coverage", {}).get(name, {}).get(key, 0))
                              for profile in profiles)
-                    for key in ("candidate_count", "attempted_count", "accepted_item_count",
+                    for key in ("candidate_count", "attempted_count",
+                                "accepted_candidate_count", "emitted_item_count",
+                                "candidate_linked_item_count", "accepted_item_count",
                                 "grounded_item_count", "non_item_count", "unresolved_count",
                                 "failed_count")
                 }
@@ -731,6 +770,24 @@ def build_candidate(output_root: Path, applications: list[dict[str, Any]],
         }, 0o644)
 
     _atomic_directory(target, build)
+    final_summary = read_json(target / "quality_summary.json")
+    final_ledger = read_json(target / "release_ledger.json")
+    metrics_root = output_root / "metrics"
+    metrics_root.mkdir(parents=True, exist_ok=True)
+    atomic_json(metrics_root / "final_export_summary.json", {
+        **final_summary,
+        "document_ids": final_ledger["document_ids"],
+        "excluded_document_ids": final_ledger["excluded_document_ids"],
+    }, 0o600)
+    run_summary_path = metrics_root / "run_summary.json"
+    if run_summary_path.exists():
+        run_summary = read_json(run_summary_path)
+        for key in ("document_count", "released_document_count",
+                    "review_required_document_count", "withheld_document_count",
+                    "excluded_document_count"):
+            run_summary[key] = final_summary[key]
+        run_summary["finalized_from_export_ledger"] = True
+        atomic_json(run_summary_path, run_summary, 0o600)
     return target
 
 

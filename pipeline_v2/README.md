@@ -354,6 +354,18 @@ entries by default. A failed batch is isolated: successful sections and batches 
 for partial safe release, and only unresolved candidates receive one changed-strategy recovery
 attempt.
 
+Each model-emitted CV item must name a candidate from its current document and batch. Batch
+envelopes and individual items are validated separately, so an invalid sibling is recorded with a
+safe failure code without discarding valid items. Candidate linkage and semantic grounding are
+different measurements: `accepted_candidate_count` has candidate units, `emitted_item_count` and
+`candidate_linked_item_count` have item units, and `grounded_item_count` counts linked items whose
+found source fields have evidence within the candidate. Every candidate has exactly one terminal
+disposition: accepted item, non-item, unresolved, or interpretation failure.
+
+Candidate discovery is intentionally not treated as ground truth. Heading-bounded fallback
+candidates allow extraction when line heuristics miss entries; precision and recall must still be
+measured against the stratified protected smoke review.
+
 The researcher `cv_profiles.jsonl` records `candidate_coverage` for each section. The protected
 loss waterfall can be regenerated without model calls:
 
@@ -365,6 +377,10 @@ New immutable runs may set both `reuse_canonical_from` and `reuse_semantic_from`
 checksum-verified for every document. Semantic reuse is deliberately limited to compatible,
 checksum-verified recommendation-letter artifacts; V2.1 CV semantics are never imported into the
 V2.2 CV subsystem.
+
+Candidate export writes `release_ledger.json` and reconciles `metrics/run_summary.json` from the
+final document-ID ledger. Recommendation-letter placeholders are parsed; malformed placeholder
+syntax is withheld at export rather than silently repaired.
 
 On the restricted UCR machine, launch the 40-application V2.2 smoke test with:
 

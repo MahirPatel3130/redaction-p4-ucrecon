@@ -20,7 +20,7 @@ from academic_pipeline_v2.cv_candidates import batch_candidates, generate_cv_can
 from academic_pipeline_v2.exporter import (
     _alias_present, _package_leaks, _sanitize_structured_research_value,
     normalize_research_letter_text, public_controlled_field, public_field,
-    validate_candidate_package,
+    valid_placeholder_syntax, validate_candidate_package,
 )
 from academic_pipeline_v2.evaluation import evaluate_run
 from academic_pipeline_v2.extraction import extract_canonical
@@ -48,9 +48,15 @@ from academic_pipeline_v2.semantic import (
 def test_research_letter_transport_normalization_is_narrow() -> None:
     text = "First\u2028[[[PERSON:person_123]]]\u2029ordinary [brackets]"
     normalized = normalize_research_letter_text(text)
-    assert normalized == "First\n[[PERSON:person_123]]\nordinary [brackets]"
+    assert normalized == "First\n[[[PERSON:person_123]]]\nordinary [brackets]"
     assert "\u2028" not in normalized
-    assert "[[[" not in normalized
+    assert not valid_placeholder_syntax(normalized)
+
+
+def test_placeholder_parser_rejects_malformed_brackets() -> None:
+    assert valid_placeholder_syntax("Hello [[PERSON:person_123]] and [[EMAIL]]")
+    assert not valid_placeholder_syntax("Hello [[[PERSON:person_123]]]")
+    assert not valid_placeholder_syntax("Hello [[PERSON:person_123]")
 from academic_pipeline_v2.errors import InferenceError
 from academic_pipeline_v2.inference import MockBackend
 from academic_pipeline_v2.util import sha256_file
@@ -535,19 +541,9 @@ def test_truncated_cv_uses_bounded_section_contracts() -> None:
 
         def complete(self, task, prompt, schema, max_tokens):
             self.tasks.append((task, max_tokens))
-            source = prompt.rsplit("SOURCE_TEXT:\n", 1)[-1]
             if task == "cv":
                 raise InferenceError("model_output_truncated")
-            full = self.mock._cv(source)
-            if task == "cv_education":
-                payload = {"section": full["sections"]["education"], "mentions": []}
-            elif task == "cv_employment":
-                payload = {"section": full["sections"]["employment"], "mentions": []}
-            elif task == "cv_publications":
-                payload = {"section": full["sections"]["publications"], "mentions": []}
-            else:
-                payload = {"research_fields": [], "research_methods": [], "mentions": []}
-            return ModelResponse(payload=payload, latency_seconds=0.01)
+            return self.mock.complete(task, prompt, schema, max_tokens)
 
         def close(self):
             return None
@@ -598,16 +594,7 @@ def test_failed_publication_batch_preserves_successful_cv_sections() -> None:
             source = prompt.rsplit("SOURCE_TEXT:\n", 1)[-1]
             if task == "cv_publications" and "Paper 8" in source:
                 raise InferenceError("synthetic_batch_failure")
-            full = self.mock._cv(source)
-            if task == "cv_education":
-                payload = {"section": full["sections"]["education"], "mentions": []}
-            elif task == "cv_employment":
-                payload = {"section": full["sections"]["employment"], "mentions": []}
-            elif task == "cv_publications":
-                payload = {"section": full["sections"]["publications"], "mentions": []}
-            else:
-                payload = {"research_fields": [], "research_methods": [], "mentions": []}
-            return ModelResponse(payload=payload, latency_seconds=0.01)
+            return self.mock.complete(task, prompt, schema, max_tokens)
 
         def close(self):
             return None
@@ -617,6 +604,76 @@ def test_failed_publication_batch_preserves_successful_cv_sections() -> None:
     assert len(result.publications.items) == 8
     assert result.candidate_coverage["publications"].failed_count == 2
     assert metrics["failed_chunk_count"] == 1
+
+
+def test_invalid_education_sibling_is_rejected_without_losing_valid_item() -> None:
+    text = "\n".join([
+        "[[PAGE:1]]", "EDUCATION",
+        "EDUCATION|Example University|PhD|Economics|2017|2022",
+    ])
+    document = privacy_document(text)
+    document.document_type = DocumentType.CV
+
+    class InvalidSiblingBackend(MockBackend):
+        def complete(self, task, prompt, schema, max_tokens):
+            response = super().complete(task, prompt, schema, max_tokens)
+            if task == "cv_education" and response.payload["section"]["items"]:
+                invalid = json.loads(json.dumps(response.payload["section"]["items"][0]))
+                invalid["degree_type"].pop("model_confidence")
+                response.payload["section"]["items"].append(invalid)
+            return response
+
+    result, metrics = extract_cv(document, InvalidSiblingBackend(), 16384, 0, 32768)
+    assert len(result.education.items) == 1
+    assert metrics["rejected_item_count"] == 1
+    assert metrics["rejected_items"][0]["error_code"] == "invalid_section_item"
+
+
+def test_unknown_candidate_id_is_explicitly_rejected() -> None:
+    text = "\n".join([
+        "[[PAGE:1]]", "EDUCATION",
+        "EDUCATION|Example University|PhD|Economics|2017|2022",
+    ])
+    document = privacy_document(text)
+    document.document_type = DocumentType.CV
+
+    class UnknownCandidateBackend(MockBackend):
+        def complete(self, task, prompt, schema, max_tokens):
+            response = super().complete(task, prompt, schema, max_tokens)
+            if task == "cv_education":
+                for item in response.payload["section"]["items"]:
+                    item["candidate_id"] = "cvcandidate_unknown"
+            return response
+
+    result, metrics = extract_cv(document, UnknownCandidateBackend(), 16384, 0, 32768)
+    assert result.education.items == []
+    assert any(row["error_code"] == "unknown_or_out_of_batch_candidate_id"
+               for row in metrics["rejected_items"])
+
+
+def test_unsupported_field_evidence_is_nulled_inside_linked_candidate() -> None:
+    text = "\n".join([
+        "[[PAGE:1]]", "EDUCATION",
+        "EDUCATION|Example University|PhD|Economics|2017|2022",
+    ])
+    document = privacy_document(text)
+    document.document_type = DocumentType.CV
+
+    class UnsupportedFieldBackend(MockBackend):
+        def complete(self, task, prompt, schema, max_tokens):
+            response = super().complete(task, prompt, schema, max_tokens)
+            if task == "cv_education":
+                field = response.payload["section"]["items"][0]["institution"]
+                field.update({"value": "Unsupported Institution", "start": None, "end": None})
+            return response
+
+    result, _ = extract_cv(document, UnsupportedFieldBackend(), 16384, 0, 32768)
+    assert len(result.education.items) == 1
+    institution = result.education.items[0].institution
+    assert institution.value is None
+    assert institution.status == ValueStatus.UNCERTAIN
+    assert institution.null_reason == "ungrounded_value_rejected"
+    assert result.candidate_coverage["education"].candidate_linked_item_count == 1
 
 
 def test_oversized_cv_is_skipped_before_model_inference() -> None:
@@ -734,6 +791,33 @@ def test_end_to_end_candidate_review_release_and_no_leak(tmp_path: Path) -> None
     assert json.loads((released / "manifest.json").read_text())["release_status"] == "ready"
     for path, before in originals.items():
         assert path.read_bytes() == before
+
+
+def test_export_withholds_malformed_letter_placeholder_and_reconciles_summary(
+        tmp_path: Path) -> None:
+    config = config_for(tmp_path)
+    process_stage(config)
+    _, documents = load_inventory(config)
+    letter = next(row for row in documents if row.document_type == DocumentType.LETTER)
+    store = CheckpointStore(config.output_root / "protected", config.cache_fingerprint())
+    checkpoint = store.load_metadata(letter)
+    artifact = store.load_artifact(checkpoint, "privacy")
+    artifact["deidentified_text"] = "Malformed [[[PERSON:doc_person_123]]] placeholder"
+    store.save_artifact(checkpoint, "privacy", artifact,
+                        checkpoint.stage_fingerprints["privacy"])
+
+    package = export_candidate_stage(config)
+    documents_out = [json.loads(line) for line in
+                     (package / "documents.jsonl").read_text().splitlines() if line]
+    exported = next(row for row in documents_out if row["document_id"] == letter.document_id)
+    assert exported["release_status"] == "withheld"
+    assert exported["failure_code"] == "malformed_placeholder_syntax"
+    ledger = json.loads((package / "release_ledger.json").read_text())
+    assert letter.document_id in ledger["document_ids"]["withheld"]
+    run_summary = json.loads((config.output_root / "metrics" / "run_summary.json").read_text())
+    quality_summary = json.loads((package / "quality_summary.json").read_text())
+    assert run_summary["released_document_count"] == quality_summary["released_document_count"]
+    assert run_summary["withheld_document_count"] == quality_summary["withheld_document_count"]
 
 
 def test_resume_reuses_released_checkpoints(tmp_path: Path) -> None:

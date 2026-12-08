@@ -145,6 +145,21 @@ class MockBackend:
             payload = self._cv(text)
         elif task.startswith("cv_"):
             full = self._cv(text)
+            marker = "CANDIDATE_MANIFEST_JSON:\n"
+            manifest = []
+            if marker in prompt:
+                encoded = prompt.split(marker, 1)[1].split("\nSOURCE_TEXT:\n", 1)[0]
+                manifest = json.loads(encoded)
+            section_name = task.removeprefix("cv_")
+            if section_name in full["sections"]:
+                for item in full["sections"][section_name]["items"]:
+                    linked = next((row for row in manifest
+                                   if item.get("start") is not None
+                                   and item["start"] < row["end"]
+                                   and item.get("end") is not None
+                                   and item["end"] > row["start"]), None)
+                    if linked:
+                        item["candidate_id"] = linked["candidate_id"]
             if task == "cv_education":
                 payload = {"section": full["sections"]["education"],
                            "mentions": full["mentions"]}

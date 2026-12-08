@@ -186,6 +186,7 @@ class EntityMention(StrictModel):
 
 class EducationItem(StrictModel):
     item_id: str
+    candidate_id: str
     degree_type: ExtractedField
     field: ExtractedField
     institution: ExtractedField
@@ -198,6 +199,7 @@ class EducationItem(StrictModel):
 
 class EmploymentItem(StrictModel):
     item_id: str
+    candidate_id: str
     organization: ExtractedField
     original_title: ExtractedField
     job_category: ExtractedField
@@ -216,6 +218,7 @@ class PublicationAuthor(StrictModel):
 
 class PublicationItem(StrictModel):
     item_id: str
+    candidate_id: str
     title: ExtractedField
     doi: ExtractedField
     publication_type: ExtractedField
@@ -248,6 +251,10 @@ class PublicationSection(Section):
 class CandidateCoverage(StrictModel):
     candidate_count: int = Field(default=0, ge=0)
     attempted_count: int = Field(default=0, ge=0)
+    accepted_candidate_count: int = Field(default=0, ge=0)
+    emitted_item_count: int = Field(default=0, ge=0)
+    candidate_linked_item_count: int = Field(default=0, ge=0)
+    # Deprecated compatibility alias. It has candidate units, not item units.
     accepted_item_count: int = Field(default=0, ge=0)
     grounded_item_count: int = Field(default=0, ge=0)
     non_item_count: int = Field(default=0, ge=0)
