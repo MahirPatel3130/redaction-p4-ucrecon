@@ -403,7 +403,12 @@ def _package_leak_report(root: Path, protected_redactions: list[Any]) -> dict[st
         def scan(value: Any, key: str | None = None) -> None:
             if isinstance(value, dict):
                 for child_key, child in value.items():
-                    scan(child, str(child_key))
+                    # Some schema-owned ID collections are grouped by status
+                    # before their list values. Preserve the collection's ID
+                    # semantics through that intermediate mapping rather than
+                    # treating status labels as field names.
+                    next_key = key if key in ID_LIST_FIELDS else str(child_key)
+                    scan(child, next_key)
             elif isinstance(value, list):
                 for child in value:
                     scan(child, key)
