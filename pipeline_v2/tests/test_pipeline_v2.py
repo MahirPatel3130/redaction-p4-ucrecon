@@ -280,6 +280,34 @@ def test_package_leak_scan_uses_token_boundaries_and_masks_opaque_ids(tmp_path: 
     assert "deterministic_identifier_in_package" in _package_leaks(package, [])
 
 
+def test_release_ledger_plural_id_fields_are_schema_validated(tmp_path: Path) -> None:
+    package = tmp_path / "candidate"
+    package.mkdir()
+    (package / "release_ledger.json").write_text(
+        json.dumps({
+            "schema_version": "2.2",
+            "document_ids": {
+                "validated_candidate": ["document_1234567890abcdef"],
+                "review_required": [],
+                "withheld": ["document_abcdef1234567890"],
+            },
+            "excluded_document_ids": ["document_fedcba0987654321"],
+        }),
+        encoding="utf-8",
+    )
+    assert _package_leaks(package, []) == []
+
+    (package / "release_ledger.json").write_text(
+        json.dumps({
+            "schema_version": "2.2",
+            "document_ids": {"validated_candidate": ["not-an-opaque-id"]},
+            "excluded_document_ids": [],
+        }),
+        encoding="utf-8",
+    )
+    assert _package_leaks(package, []) == ["invalid_opaque_join_id"]
+
+
 def test_jsonl_validator_preserves_unicode_line_separator_inside_text(tmp_path: Path) -> None:
     package = tmp_path / "candidate"
     package.mkdir()

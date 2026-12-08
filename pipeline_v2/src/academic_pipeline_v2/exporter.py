@@ -278,6 +278,9 @@ ID_FIELDS = {
     "source_id", "target_id", "recommender_person_id", "applicant_person_id",
     "primary_cv_document_id", "duplicate_of_document_id",
 }
+ID_LIST_FIELDS = {
+    "document_ids", "excluded_document_ids",
+}
 
 
 def _sanitize_structured_research_value(value: Any, key: str | None = None) -> Any:
@@ -405,7 +408,7 @@ def _package_leak_report(root: Path, protected_redactions: list[Any]) -> dict[st
                 for child in value:
                     scan(child, key)
             elif isinstance(value, str) and value:
-                if key in ID_FIELDS:
+                if key in ID_FIELDS or key in ID_LIST_FIELDS:
                     if not OPAQUE_ID_PATTERN.fullmatch(value):
                         findings.append("invalid_opaque_join_id")
                     return
